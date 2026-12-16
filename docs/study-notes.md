@@ -80,6 +80,10 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
   object at setup time, but pytest swaps `sys.stdout` between the setup and test
   phases. Fix: capture log *records* (`caplog`) and format them with the app's real
   formatter, which checks the same JSON without depending on streams.
+- **CI failed in 5 s: `Unable to resolve action astral-sh/setup-uv@v10`.** That action
+  publishes only exact tags (`v10.4.2`), no floating `v10`. Fix: pin every action to a
+  **commit SHA** with the version as a comment. A tag can be moved to point at different
+  code (a supply-chain attack vector); a SHA cannot. Dependabot can still bump SHAs.
 - **The test client itself logs** (httpx logs "HTTP Request: GET …"). The test filters
   those out, since they are client output, not server output.
 

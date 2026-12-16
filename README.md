@@ -1,6 +1,6 @@
 # Ledger API
 
-[![CI](https://github.com/jasnoorsandhu61/ledger-api/actions/workflows/ci.yml/badge.svg)](https://github.com/jasnoorsandhu61/ledger-api/actions/workflows/ci.yml)
+[![CI](https://github.com/jasnoorsandhu51/Finance-Ledger-API/actions/workflows/ci.yml/badge.svg)](https://github.com/jasnoorsandhu51/Finance-Ledger-API/actions/workflows/ci.yml)
 
 A double-entry ledger REST API: every transfer writes balanced debit and credit
 entries, money never appears or disappears, and retried requests never charge twice.

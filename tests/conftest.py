@@ -8,23 +8,40 @@ from alembic import command
 from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.rows import dict_row
+from pydantic import SecretStr
 from testcontainers.community.postgres import PostgresContainer
 
 from ledger.config import Settings
+from ledger.db import Database
 from ledger.main import create_app
 from tests.pg import DBNAME, ROOT, Conn, PgServer, alembic_config
 
 
 @pytest.fixture
-def settings() -> Settings:
-    # Explicit values so a developer's local .env cannot change test behaviour.
-    return Settings(log_level="INFO", log_json=True)
+def settings(clean_db: PgServer) -> Settings:
+    # Explicit values, and no .env file, so a developer's local config cannot leak in.
+    return Settings(
+        _env_file=None,
+        database_url=SecretStr(clean_db.sqlalchemy_url("ledger_app")),
+        log_level="INFO",
+        log_json=True,
+    )
 
 
 @pytest.fixture
 def client(settings: Settings) -> Iterator[TestClient]:
     with TestClient(create_app(settings)) as c:
         yield c
+
+
+@pytest.fixture
+def db(settings: Settings) -> Iterator[Database]:
+    """The API's own Database object (connects as ledger_app), outside any HTTP request."""
+    database = Database.from_settings(settings)
+    try:
+        yield database
+    finally:
+        database.engine.dispose()
 
 
 # ---------------------------------------------------------------- Postgres

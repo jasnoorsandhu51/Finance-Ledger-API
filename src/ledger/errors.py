@@ -9,6 +9,7 @@ Three sources of errors, one format:
 from collections.abc import Mapping
 from http import HTTPStatus
 from typing import Any, ClassVar, cast
+from uuid import UUID
 
 import structlog
 from fastapi import FastAPI, Request
@@ -71,6 +72,44 @@ class AccountNotFoundError(ProblemError):
 
     def __init__(self, account_id: int) -> None:
         super().__init__(f"Account {account_id} does not exist.")
+
+
+class TransactionNotFoundError(ProblemError):
+    status = 404
+    slug = "transaction-not-found"
+    title = "Transaction not found"
+
+    def __init__(self, transaction_id: UUID) -> None:
+        super().__init__(f"Transaction {transaction_id} does not exist.")
+
+
+class SameAccountError(ProblemError):
+    status = 422
+    slug = "same-account"
+    title = "Source and destination are the same account"
+
+    def __init__(self, account_id: int) -> None:
+        super().__init__(f"Cannot transfer from account {account_id} to itself.")
+
+
+class CurrencyMismatchError(ProblemError):
+    status = 422
+    slug = "currency-mismatch"
+    title = "Accounts have different currencies"
+
+    def __init__(self, from_currency: str, to_currency: str) -> None:
+        super().__init__(
+            f"Cannot transfer from a {from_currency} account to a {to_currency} account."
+        )
+
+
+class InsufficientFundsError(ProblemError):
+    status = 422
+    slug = "insufficient-funds"
+    title = "Insufficient funds"
+
+    def __init__(self, account_id: int) -> None:
+        super().__init__(f"Account {account_id} does not have enough funds for this transfer.")
 
 
 # ---------------------------------------------------------------- responses

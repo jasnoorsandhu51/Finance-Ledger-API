@@ -6,7 +6,8 @@ would also reject a UUID or datetime sent as a JSON string.
 """
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints
 
@@ -24,7 +25,13 @@ AccountName = Annotated[
 ]
 
 # Postgres BIGINT range: a larger id would be a DB error (500) instead of a 422.
-AccountId = Annotated[int, Field(ge=1, le=2**63 - 1)]
+_ACCOUNT_ID_RANGE = Field(ge=1, le=2**63 - 1)
+# In a path the id arrives as text, so it must be parsed ("42" -> 42).
+AccountId = Annotated[int, _ACCOUNT_ID_RANGE]
+# In a JSON body it must already be a number: "42" or 42.0 is a client bug, not an id.
+StrictAccountId = Annotated[StrictInt, _ACCOUNT_ID_RANGE]
+
+Description = Annotated[str, StringConstraints(strict=True, max_length=500)]
 
 
 class AccountCreate(BaseModel):
@@ -51,3 +58,29 @@ class Balance(BaseModel):
     account_id: int
     currency: str
     balance_cents: int
+
+
+class TransferCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_account_id: StrictAccountId
+    to_account_id: StrictAccountId
+    amount_cents: AmountCents
+    description: Description | None = None
+
+
+class Entry(BaseModel):
+    id: int
+    account_id: int
+    # Negative = debit (money out of the account), positive = credit (money in).
+    amount_cents: int
+    created_at: datetime
+
+
+class Transaction(BaseModel):
+    id: UUID
+    kind: Literal["transfer", "reversal"]
+    reverses_id: UUID | None
+    description: str | None
+    created_at: datetime
+    entries: list[Entry]

@@ -3,7 +3,8 @@
 The schema itself is owned by the hand-written migrations; these must mirror them.
 tests/integration/db/test_tables.py fails if a column, type or nullability drifts.
 Server-side defaults are deliberately not repeated here: an INSERT that omits a
-column lets Postgres fill it in.
+column lets Postgres fill it in. A primary key filled in by Postgres is marked
+FetchedValue(), so SQLAlchemy knows to expect it back rather than send it.
 """
 
 from sqlalchemy import (
@@ -12,6 +13,7 @@ from sqlalchemy import (
     Boolean,
     Column,
     DateTime,
+    FetchedValue,
     ForeignKey,
     Identity,
     Integer,
@@ -39,7 +41,7 @@ accounts = Table(
 transactions = Table(
     "transactions",
     metadata,
-    Column("id", Uuid, primary_key=True),
+    Column("id", Uuid, FetchedValue(), primary_key=True),  # DEFAULT gen_random_uuid()
     Column("kind", Text, nullable=False),
     Column("reverses_id", Uuid, ForeignKey("transactions.id"), nullable=True),
     Column("description", Text, nullable=True),

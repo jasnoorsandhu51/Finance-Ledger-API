@@ -20,8 +20,14 @@ AmountCents = Annotated[StrictInt, Field(gt=0, le=MAX_AMOUNT_CENTS)]
 # an account in a currency with no system funding account can never receive money.
 Currency = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Z]{3}$")]
 
+# Postgres TEXT and JSONB cannot store NUL (\u0000); reject it here, not with a DB error.
+_NO_NUL = r"^[^\x00]*$"
+
 AccountName = Annotated[
-    str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=200)
+    str,
+    StringConstraints(
+        strict=True, strip_whitespace=True, min_length=1, max_length=200, pattern=_NO_NUL
+    ),
 ]
 
 # Postgres BIGINT range: a larger id would be a DB error (500) instead of a 422.
@@ -31,7 +37,7 @@ AccountId = Annotated[int, _ACCOUNT_ID_RANGE]
 # In a JSON body it must already be a number: "42" or 42.0 is a client bug, not an id.
 StrictAccountId = Annotated[StrictInt, _ACCOUNT_ID_RANGE]
 
-Description = Annotated[str, StringConstraints(strict=True, max_length=500)]
+Description = Annotated[str, StringConstraints(strict=True, max_length=500, pattern=_NO_NUL)]
 
 
 class AccountCreate(BaseModel):

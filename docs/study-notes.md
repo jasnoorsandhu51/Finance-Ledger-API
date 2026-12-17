@@ -400,6 +400,97 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 
 ---
 
+## Phase 5: Idempotency (ADR 0003)
+
+### 31. The problem idempotency solves
+- A client sends a transfer and the connection drops. Did it happen? The client can't
+  know, so it must be able to **retry safely**: the retry must not move money again,
+  and must get the same answer as the first attempt.
+- **What:** the client sends `Idempotency-Key: <unique per logical request>`. Same key
+  and same body means "this is a retry". The server remembers the response per key.
+- **Interview:** "Network failures make the client's view ambiguous. The key turns
+  'at least once' retries into an exactly-once effect."
+
+### 32. The key row commits with the entries (the most important rule)
+- Steps 1, 2 and 6 run in the **same DB transaction** as the transfer.
+- **Why:** if the key were saved in a separate transaction, two failure windows open:
+  - transfer commits, then crash before saving the key → the retry moves money **twice**;
+  - key saved first, then the transfer fails → the retry replays a success that **never happened**.
+  In one transaction, both commit or neither does.
+- **Proof:** a test crashes `idempotency.save` after the transfer is written. Result: 500,
+  nothing persisted, and a retry with the same key moves the money exactly once.
+  Mutation check: saving the key in its own transaction made 2 tests fail.
+- **Interview:** "The idempotency record is part of the business write, not a cache next to it."
+
+### 33. Step 1: a transaction-scoped advisory lock, try-only
+- `pg_try_advisory_xact_lock(hashtextextended(key, 0))`: a lock on a *number*, not a row.
+  The key row doesn't exist yet on the first attempt, so there is no row to lock.
+- **`try`:** don't wait. A concurrent duplicate gets **409** immediately instead of holding
+  a connection and a thread while it waits. The client retries and gets the replay.
+- **`_xact_`:** released automatically at COMMIT/ROLLBACK. A session-level lock leaks if
+  the code forgets to unlock, stays on the pooled connection, and breaks behind
+  PgBouncer in transaction mode (the next statement may run on a different server connection).
+- **Hash collisions** (two keys, same 64-bit hash) only cause a spurious 409. The lock
+  decides who goes first; the key row decides what is written.
+- **Why the retry sees the first request's row:** Postgres makes a commit visible
+  *before* releasing that transaction's locks. So once B gets the lock, its next
+  statement (READ COMMITTED takes a new snapshot per statement) sees A's key row.
+- **Tested deterministically:** the test holds the advisory lock from another connection →
+  409, nothing written; releases it → 201.
+
+### 34. Step 2: replay, or 422 if the body differs
+- **Hash** = `sha256(method \n path \n canonical JSON of the *validated* body)`.
+  Hashing the validated model, not the raw bytes, means key order, whitespace and
+  `"description": null` vs absent don't make a retry look different. The path is in the
+  hash, so a key used on `/transfers` can't be replayed on a reversal endpoint.
+- **Same hash → replay** the saved status and body, plus `Idempotent-Replayed: true`.
+  It replays the *outcome*: it doesn't re-check funds that may have changed since.
+- **Different hash → 422** `idempotency-key-reused`. That's a client bug (key reuse);
+  silently replaying the old answer would hide it.
+
+### 35. Only successes are stored
+- A 422 (insufficient funds) rolls back the whole transaction, key row included. So the
+  client can fund the account and retry **with the same key**. Tested.
+- **Rejected:** storing failures too (some APIs do). Then a "temporarily insufficient"
+  answer would be stuck on the key forever.
+
+### 36. The primary key is the backstop (409)
+- If two requests ever got past steps 1–2 together (a bug, or a lock-hash edge case),
+  the second `INSERT INTO idempotency_keys` hits the PK, raises `UniqueViolation`,
+  is mapped to 409, and **its transfer rolls back with it**.
+- Tested by faking a lookup miss: second request → 409, no second transfer.
+
+### 37. Byte-identical replays: canonical JSON
+- JSONB normalises objects (it does not keep key order), so a replay rendered by FastAPI
+  from JSONB would have different bytes than the original.
+- Both the original and the replay are rendered with `canonical_json`
+  (`sort_keys=True, separators=(",", ":")`), the same function used for the request hash.
+
+### 38. The header: 400, not 422; visible ASCII only
+- The parameter is optional in FastAPI's signature, so a missing header is our
+  `400 idempotency-key-required` and not FastAPI's generic 422.
+- 1–255 **visible ASCII** characters: the key is logged and compared byte for byte, so no
+  spaces, control characters or Unicode lookalikes.
+
+### 39. Retention and the purge command
+- `ledger purge-idempotency-keys --older-than 24h` (typer). It runs as `ledger_app`, which
+  has DELETE on `idempotency_keys` and on nothing else.
+- **Contract:** retries are safe for at least 24 h. A retry after the purge is a new request.
+- At scale you'd delete in batches (`… WHERE ctid IN (SELECT … LIMIT 10000)`) to keep
+  transactions short. Not needed yet.
+
+### Gotchas hit in Phase 5
+- **NUL characters.** Postgres TEXT and JSONB can't store `\u0000`. A name or description
+  containing one passed validation and then failed in Postgres as a 500. Now rejected
+  at the edge (422).
+- **Test helper bug:** `key or uuid4()` treated the empty-string key `""` as "no key", so the
+  "empty key → 400" test sent a valid key. Fix: `uuid4() if key is None else key`.
+- **Mutation checks:** no advisory lock (1 test red), no hash comparison (3 red), unique
+  violation not mapped to 409 (1 red), key saved in its own transaction (2 red; note the
+  sequential 5-retry test alone would not catch that one).
+
+---
+
 ## Practice questions so far
 1. Why sync endpoints for a ledger? What would make you switch to async?
 2. What problem does SERIALIZABLE solve that `FOR UPDATE` doesn't?
@@ -420,3 +511,9 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 17. Your funds check has a bug. What stops an overdraft, and what does the client see?
 18. Where exactly does a transfer commit, and why is `transfer.committed` logged after it?
 19. A test passes with and without your `ORDER BY`. Is the `ORDER BY` needed? How do you test it?
+20. Why must the idempotency row be written in the same transaction as the entries? Name both failure windows.
+21. Why an advisory lock and not `SELECT … FOR UPDATE` on the key row?
+22. Why `pg_try_advisory_xact_lock` and not `pg_advisory_lock`?
+23. A transfer failed with insufficient funds. Can the client retry with the same key? Why?
+24. Two different keys hash to the same advisory lock number. What happens?
+25. How do you make a replay byte-identical when the body is stored as JSONB?

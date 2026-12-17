@@ -17,9 +17,32 @@ cp .env.example .env
 uv sync
 docker compose up -d --wait db      # Postgres 16; first start creates the DB roles
 uv run alembic upgrade head          # schema, triggers, grants, seed
-uv run uvicorn ledger.main:app --reload
+uv run uvicorn ledger.main:create_app --factory --reload
 curl -i localhost:8000/healthz
 ```
+
+Interactive API docs: <http://localhost:8000/docs>.
+
+## API
+
+| Method & path | Success | Errors |
+|---|---|---|
+| `POST /accounts` | 201 + `Location` | 422 |
+| `GET /accounts/{id}` | 200 (includes `balance_cents`) | 404 · 422 |
+| `GET /accounts/{id}/balance` | 200 | 404 · 422 |
+| `GET /healthz` | 200 | |
+
+```bash
+curl -s -X POST localhost:8000/accounts \
+  -H 'content-type: application/json' -d '{"name": "Alice", "currency": "USD"}'
+# {"id":2,"name":"Alice","currency":"USD","allow_overdraft":false,"is_system":false,
+#  "balance_cents":0,"created_at":"..."}
+```
+
+Money is always integer cents. New accounts start at 0: a body that tries to set
+`balance_cents` or `is_system` is rejected. Every error is `application/problem+json`
+([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)); the types are listed in
+[docs/problems.md](docs/problems.md).
 
 ## Development
 

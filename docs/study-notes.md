@@ -203,6 +203,116 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 
 ---
 
+## Phase 3: Accounts API & error model
+
+### 17. One way to run a transaction: `db.transaction()`
+- **What:** `with db.transaction() as conn:` runs `BEGIN`, sets `lock_timeout` (5 s) and
+  `statement_timeout` (10 s) **for this transaction only**, then commits, or rolls back if
+  the block raises. Every endpoint uses it, reads included.
+- **Why `SET LOCAL` and not `SET`:** connections are pooled. A plain `SET` sticks to the
+  connection and leaks into whatever request borrows it next. `SET LOCAL` ends with the
+  transaction. It is also the only form that is safe behind PgBouncer in transaction mode.
+- **How:** `SELECT set_config('lock_timeout', :v, true)`. The `true` means "local".
+  Unlike `SET LOCAL`, `set_config` accepts bind parameters, so no string formatting in SQL.
+- **Why timeouts at all:** without `lock_timeout`, a request waiting on a locked row waits
+  forever and threads pile up behind a hot account. A bounded wait fails fast and can be
+  retried (Phase 9 maps it to 503 + `Retry-After`).
+- **Isolation set on the engine:** `READ COMMITTED` explicitly, so ADR 0001 is in code,
+  not just a Postgres default.
+- **Interview:** "Timeouts are per transaction with SET LOCAL, because pooled connections
+  are shared, and a session setting would leak into the next request."
+
+### 18. Commit *before* the response, so no yield dependency
+- **What:** The endpoint opens the transaction itself (`with db.transaction()`), instead
+  of a FastAPI `Depends` that yields a connection and commits afterwards.
+- **Why:** The commit is where the deferred sum-to-zero trigger runs, so it can fail. A
+  yield dependency's cleanup may run after the response is already sent
+  (FastAPI has changed this timing between versions). Then the client
+  could get a 201 for a transaction that never committed. With the `with` block the
+  order is always: commit succeeds → build the response.
+- **Interview:** "A 201 must mean the row is durable, so the commit happens inside the
+  endpoint before the response exists."
+
+### 19. Errors are RFC 9457 problem+json, from one place
+- **What:** `errors.py` turns three kinds of failure into the same shape
+  (`type`, `title`, `status`, `detail`, `instance`):
+  1. domain errors: subclasses of `ProblemError` (e.g. `AccountNotFoundError`, 404),
+     raised by services, which know nothing about HTTP responses;
+  2. framework errors: validation (422), unknown route (404), wrong method (405, keeps
+     the `Allow` header);
+  3. anything unexpected: 500 (see 20).
+- **`type` is the contract.** Clients branch on it, never on the `detail` text. Ours are
+  absolute URLs that point at [problems.md](problems.md) (RFC 9457 recommends absolute
+  and dereferenceable). Errors that say nothing beyond the HTTP status use `about:blank`,
+  as the RFC defines.
+- **Validation errors list only `loc`, `msg`, `type`.** Pydantic also offers `input` (the
+  submitted value, which might be a secret, echoed back) and `ctx` (may hold objects
+  that aren't JSON-serialisable and would crash the handler).
+- **OpenAPI is honest:** each route documents its problem responses under
+  `application/problem+json`, and FastAPI's default 422 schema (which we never send) is gone.
+- **Interview:** "Every error has a stable machine-readable `type`. The format is the
+  standard RFC 9457, so clients can parse every error the same way."
+
+### 20. The 500 handler is a middleware *inside* the request-id middleware
+- **What:** `UnhandledErrorMiddleware` catches any exception, logs it with its traceback,
+  and sends a 500 problem. It is added before `RequestIdMiddleware`, so it runs inside it.
+- **Why not `app.add_exception_handler(Exception, ...)`?** Starlette runs that handler
+  in `ServerErrorMiddleware`, the *outermost* layer, outside our request-id middleware.
+  The 500 would then go out without `X-Request-ID`, which is exactly the response you
+  most need to trace.
+- **If headers were already sent** it re-raises: you can't change a response that has started.
+- **The client sees nothing internal**, only "Internal Server Error". The details are in
+  the log line, found by request id.
+- **Interview:** "Middleware order decides what a 500 looks like. I put the catch-all
+  inside the request-id layer so even crashes are traceable."
+
+### 21. Strict input: integer cents, no smuggled fields
+- **`AmountCents = StrictInt, gt=0, le=10**12`.** Rejects `100.0`, `"100"` and `True`.
+  Python's `bool` is a subclass of `int`, so without strict mode `true` would be 1 cent.
+  Defined now (unit-tested); transfers use it in Phase 4.
+- **Strict per field, not `strict=True` on the model:** FastAPI validates the decoded
+  JSON in Python mode. There, a model-wide strict mode would also reject UUIDs and
+  datetimes sent as JSON strings.
+- **`extra="forbid"` on `AccountCreate`:** `{"balance_cents": 100}` or `{"is_system": true}`
+  gets a 422, not silently dropped. That is the API layer of "money only enters by a transfer".
+  The DB layer is the column-limited INSERT grant from Phase 2.
+- **Currency:** format only (`^[A-Z]{3}$`), not a list of real ISO codes. An account in a
+  made-up currency can never be funded, because no system account exists for it.
+- **Account id in the path is bounded to BIGINT (`1..2^63-1`).** Without the bound,
+  `/accounts/9223372036854775808` reaches Postgres, overflows, and becomes a 500.
+- **Interview:** "Input is rejected at the edge with a precise 422. The database
+  constraints are the second line, not the first."
+
+### 22. App factory, no import-time side effects
+- **What:** `uvicorn ledger.main:create_app --factory`. There is no module-level `app`.
+- **Why:** `database_url` is now required. A module-level `app = create_app()` would read
+  settings (and fail) the moment any test imported `ledger.main`. Tests build apps with
+  their own settings. Creating the engine doesn't connect, and the pool is disposed on shutdown.
+
+### 23. `tables.py` mirrors the migrations, and a test proves it
+- **What:** SQLAlchemy Core `Table`s for building queries. The schema itself still comes
+  only from the hand-written migrations.
+- **Risk:** two definitions of the same schema drift apart.
+- **Guard:** `test_tables.py` reflects each table from the migrated DB and compares
+  column names, types and nullability.
+
+### Gotchas hit in Phase 3
+- **`create_app()` inside a test body broke `caplog`.** `configure_logging` replaces the root
+  log handlers, including the one pytest adds for the test. Fix: build the app in a fixture,
+  which runs before pytest attaches its call-phase handler.
+- **`log.exception(...)` stores `exc_info=True`, which is resolved lazily.** Format the
+  record outside the `except` block and the traceback is gone. Fix: pass the exception
+  object, `log.error(..., exc_info=exc)`.
+- **structlog's `dict_tracebacks` logged every frame's local variables.** A traceback from
+  the write path could have put request bodies or connection strings into the logs.
+  Switched to `ExceptionDictTransformer(show_locals=False)` and a test asserts no locals.
+- **FastAPI files an extra response `model` under `application/json`**, even if you list
+  `application/problem+json`. A small `openapi()` override moves it.
+- **Proving the tests can fail:** removed `extra="forbid"` (5 tests red), removed the
+  BIGINT bound on the id (3 red), made the timeouts session-level instead of local (1 red).
+
+---
+
 ## Practice questions so far
 1. Why sync endpoints for a ledger? What would make you switch to async?
 2. What problem does SERIALIZABLE solve that `FOR UPDATE` doesn't?
@@ -213,3 +323,8 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 7. Why can't the app role `INSERT` into `accounts.balance_cents`? What would break?
 8. Why TRUNCATE between tests instead of rolling back a transaction?
 9. Your balance is a cache. How do you know it is right?
+10. Why must the commit happen before the HTTP response is built?
+11. Why `SET LOCAL` instead of `SET` for timeouts? What breaks with a connection pool?
+12. A client sends `{"amount": true}`. What happens, and why does Python make this a trap?
+13. Why is the 500 handler a middleware and not an `Exception` handler?
+14. Why does a validation error not echo the submitted values back?

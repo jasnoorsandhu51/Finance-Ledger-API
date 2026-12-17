@@ -17,6 +17,11 @@ _REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
 _log = structlog.stdlib.get_logger("ledger.http")
 
+# Structured tracebacks without frame locals: locals can hold request bodies or secrets.
+_dict_tracebacks = structlog.processors.ExceptionRenderer(
+    structlog.tracebacks.ExceptionDictTransformer(show_locals=False)
+)
+
 
 def configure_logging(settings: Settings) -> None:
     shared: list[structlog.typing.Processor] = [
@@ -26,7 +31,7 @@ def configure_logging(settings: Settings) -> None:
         structlog.processors.TimeStamper(fmt="iso", utc=True),
     ]
     renderer: list[structlog.typing.Processor] = (
-        [structlog.processors.dict_tracebacks, structlog.processors.JSONRenderer()]
+        [_dict_tracebacks, structlog.processors.JSONRenderer()]
         if settings.log_json
         else [structlog.dev.ConsoleRenderer()]
     )

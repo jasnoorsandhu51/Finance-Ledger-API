@@ -313,6 +313,93 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 
 ---
 
+## Phase 4: Transfers & locking
+
+### 24. Lock both accounts, always in ascending id order
+- **What:** `lock_accounts(conn, ids)` in `services/locking.py` is the only code that locks
+  account rows: `SELECT … WHERE id IN (…) ORDER BY id FOR UPDATE`.
+- **Why the order matters:** transfer 1 (A→B) locks A, transfer 2 (B→A) locks B. Now
+  each waits for the other's row: a **deadlock**. Postgres detects it after
+  `deadlock_timeout` (1 s) and kills one, which is a 500 to the client. If everyone locks
+  the lower id first, whoever gets the lower id can always go on to get the higher one.
+  A cycle can't form.
+- **Why one statement is enough:** Postgres locks rows as the query returns them (the
+  LockRows step sits above the Sort in the plan), so `ORDER BY id` is the lock order.
+  Docs warning: under READ COMMITTED, `ORDER BY … FOR UPDATE` can return rows out of
+  order if a concurrent update changes the *sort key*. Our sort key is `id`, which
+  never changes.
+- **Ids that don't exist** are just missing from the result; the transfer turns that into a 404.
+- **Interview:** "Deadlocks need a cycle of waits. A single global lock order makes a
+  cycle impossible, and the order is a line of SQL I can point to."
+
+### 25. Check *after* locking (no check-then-act race)
+- **Order in `post_transfer`:** same account? (no DB needed) → lock both → both exist? →
+  same currency? → enough funds? → write.
+- **Why after the lock:** if I read the balance without a lock, two concurrent transfers
+  could both see 100, both pass "100 ≥ 80", and both withdraw. That's a
+  **time-of-check/time-of-use** race. Under `FOR UPDATE`, the second transfer waits
+  and then reads the *new* balance (READ COMMITTED re-reads the locked row).
+- **Interview:** "Validation and write happen under the same row lock, so what I
+  checked is still true when I write."
+
+### 26. Relative balance updates, and Postgres as the backstop
+- **What:** `UPDATE accounts SET balance_cents = balance_cents + :delta` rather than
+  `SET balance_cents = :new_value`.
+- **Why:** with the lock either form is correct, but the relative form can't lose an
+  update even if a code path ever forgot to lock first.
+- **Backstop proven:** a test makes the code believe the account allows overdraft. The
+  code then lets a too-big transfer through, and `CHECK (allow_overdraft OR balance_cents >= 0)`
+  rejects it. The client gets a 500 (a bug), but **no money moves**.
+- **Interview:** "If my funds check has a bug, the worst case is a 500, not an overdraft."
+
+### 27. The one rule only the code enforces: same-account transfers
+- **Found by mutation testing:** with the same-account check removed, Postgres
+  *accepted* the transfer: −x and +x on one account sum to zero and the balance is
+  unchanged. Only the test caught it.
+- **Harmless but wrong** (a no-op transaction in the history). A DB-level option would be
+  `UNIQUE (transaction_id, account_id)` on entries. Not added: it is not one of the
+  money invariants, and it would forbid legitimate multi-leg designs later.
+
+### 28. One DB transaction for the whole write, and a test that proves it
+- The service never commits. The endpoint's `with db.transaction()` wraps steps 3–5, so
+  any exception rolls back the transaction row, the entries and the balance updates together.
+- **Proof:** a test makes the *second* balance update crash, after the transaction, both
+  entries and the first balance update were written. Response is 500 and the database
+  snapshot is identical to before.
+- Every rejection (404/422) is also asserted to leave the snapshot unchanged
+  (transaction count, entry count, every balance).
+
+### 29. One log event per transfer attempt
+- `transfer.committed` (transaction id, accounts, amount, duration) is logged **after**
+  the `with` block, i.e. after COMMIT. Logging inside would claim a commit that
+  might still fail (deferred trigger).
+- `transfer.rejected` carries `reason` = the problem slug, so rejections can be counted
+  by cause. Both carry the request id automatically.
+
+### 30. Smaller decisions
+- **Response from `RETURNING`**, not a second SELECT. A test asserts
+  `GET /transactions/{id}` returns exactly the POST body, so the two code paths can't drift.
+- **Ids are strict in the body, lax in the path.** A path is always text (`"42"` must
+  parse), but in JSON `"42"` or `42.0` for an id is a client bug.
+- **`FetchedValue()` on `transactions.id`:** tells SQLAlchemy the server generates the key
+  (`gen_random_uuid()`) without copying the expression from the migration.
+
+### Gotchas hit in Phase 4
+- **A mutation that survived:** removing `ORDER BY id` didn't fail the lock-order test,
+  because with two ids Postgres reads the primary-key index in ascending order anyway.
+  Correct by accident is not a guarantee, so a second test pins `ORDER BY accounts.id`
+  and `FOR UPDATE` in the compiled SQL.
+- **How the lock-order test works:** connection 1 locks the *higher* id. A thread calls
+  `lock_accounts([high, low])` and blocks (seen in `pg_locks WHERE NOT granted`).
+  Connection 3 then tries `FOR UPDATE NOWAIT` on the *lower* id and gets
+  `LockNotAvailable`. So the thread took the lower id first, although it was passed second.
+- **SQLAlchemy warned** that the UUID primary key had no default. Pytest now runs with
+  `filterwarnings = error`, so a warning like that fails the build.
+- **Other mutation checks:** locking in argument order (1 test red), no funds check
+  (3 red: the DB CHECK still stops it, but as a 500), no same-account check (1 red).
+
+---
+
 ## Practice questions so far
 1. Why sync endpoints for a ledger? What would make you switch to async?
 2. What problem does SERIALIZABLE solve that `FOR UPDATE` doesn't?
@@ -328,3 +415,8 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 12. A client sends `{"amount": true}`. What happens, and why does Python make this a trap?
 13. Why is the 500 handler a middleware and not an `Exception` handler?
 14. Why does a validation error not echo the submitted values back?
+15. Two transfers A→B and B→A run at once. Walk through the deadlock, and how lock order prevents it.
+16. Why must the funds check happen after `FOR UPDATE`, not before?
+17. Your funds check has a bug. What stops an overdraft, and what does the client see?
+18. Where exactly does a transfer commit, and why is `transfer.committed` logged after it?
+19. A test passes with and without your `ORDER BY`. Is the `ORDER BY` needed? How do you test it?

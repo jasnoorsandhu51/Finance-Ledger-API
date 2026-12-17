@@ -31,7 +31,9 @@ Interactive API docs: <http://localhost:8000/docs>.
 | `GET /accounts/{id}` | 200 (includes `balance_cents`) | 404 · 422 |
 | `GET /accounts/{id}/balance` | 200 | 404 · 422 |
 | `POST /transfers` (header `Idempotency-Key` required) | 201 + `Location` | 400 missing/invalid key · 404 account · 409 same key in flight · 422 insufficient funds / same account / currency mismatch / key reused with a different body / validation |
+| `GET /accounts/{id}/entries?limit=&cursor=` | 200 `{items, next_cursor}`, newest first, with `balance_after_cents` | 400 bad cursor · 404 · 422 |
 | `GET /transactions/{id}` | 200 (with its entries) | 404 · 422 |
+| `POST /transactions/{id}/reversals` (header `Idempotency-Key` required) | 201 + `Location` | 400 missing/invalid key · 404 · 409 already reversed / same key in flight · 422 would overdraw / reversal of a reversal / key reused |
 | `GET /healthz` | 200 | |
 
 ```bash
@@ -65,6 +67,22 @@ key and body again returns the original response byte for byte, with
 a 422. The key is recorded in the same database transaction as the entries, so a
 crash can never leave one without the other. Rejected transfers don't use up the key.
 See [ADR 0003](docs/adr/0003-idempotency.md).
+
+**Mistakes are reversed, never edited.** History is append-only, so a wrong transfer
+is undone by a reversal: a new transaction with every entry negated, linked to the
+original by `reverses_id`. A transaction can be reversed once, and a reversal that
+would overdraw an account is rejected. See [ADR 0004](docs/adr/0004-reversals.md).
+
+```bash
+curl -s -X POST localhost:8000/transactions/17c3…/reversals \
+  -H 'Idempotency-Key: undo-rent-dec' -H 'content-type: application/json' \
+  -d '{"description": "charged twice"}'
+```
+
+**History pages are stable.** `GET /accounts/{id}/entries` uses keyset pagination
+(`WHERE id < cursor ORDER BY id DESC`, no OFFSET): new entries arriving while a
+client pages never cause skips or duplicates. Each entry carries the account's
+balance right after it.
 
 Money is always integer cents. New accounts start at 0: a body that tries to set
 `balance_cents` or `is_system` is rejected. Every error is `application/problem+json`

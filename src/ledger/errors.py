@@ -112,6 +112,44 @@ class InsufficientFundsError(ProblemError):
         super().__init__(f"Account {account_id} does not have enough funds for this transfer.")
 
 
+class IdempotencyKeyRequiredError(ProblemError):
+    status = 400
+    slug = "idempotency-key-required"
+    title = "Idempotency-Key header required"
+
+    def __init__(self) -> None:
+        super().__init__("Send an Idempotency-Key header, unique per logical request.")
+
+
+class InvalidIdempotencyKeyError(ProblemError):
+    status = 400
+    slug = "idempotency-key-invalid"
+    title = "Invalid Idempotency-Key header"
+
+    def __init__(self) -> None:
+        super().__init__("Idempotency-Key must be 1 to 255 visible ASCII characters.")
+
+
+class IdempotencyKeyInUseError(ProblemError):
+    status = 409
+    slug = "idempotency-key-in-use"
+    title = "A request with this Idempotency-Key is in progress"
+
+    def __init__(self) -> None:
+        super().__init__("Another request with this Idempotency-Key is being processed. Retry.")
+
+
+class IdempotencyKeyReusedError(ProblemError):
+    status = 422
+    slug = "idempotency-key-reused"
+    title = "Idempotency-Key reused with a different request"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This Idempotency-Key was already used for a different request. Use a new key."
+        )
+
+
 # ---------------------------------------------------------------- responses
 
 

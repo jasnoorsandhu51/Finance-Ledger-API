@@ -30,7 +30,7 @@ Interactive API docs: <http://localhost:8000/docs>.
 | `POST /accounts` | 201 + `Location` | 422 |
 | `GET /accounts/{id}` | 200 (includes `balance_cents`) | 404 · 422 |
 | `GET /accounts/{id}/balance` | 200 | 404 · 422 |
-| `POST /transfers` | 201 + `Location` | 404 account · 422 insufficient funds / same account / currency mismatch / validation |
+| `POST /transfers` (header `Idempotency-Key` required) | 201 + `Location` | 400 missing/invalid key · 404 account · 409 same key in flight · 422 insufficient funds / same account / currency mismatch / key reused with a different body / validation |
 | `GET /transactions/{id}` | 200 (with its entries) | 404 · 422 |
 | `GET /healthz` | 200 | |
 
@@ -46,8 +46,10 @@ which is allowed to go negative), so all balances always sum to 0:
 
 ```bash
 curl -s -X POST localhost:8000/transfers -H 'content-type: application/json' \
+  -H 'Idempotency-Key: fund-alice-1' \
   -d '{"from_account_id": 1, "to_account_id": 2, "amount_cents": 10000}'
 curl -s -X POST localhost:8000/transfers -H 'content-type: application/json' \
+  -H 'Idempotency-Key: rent-dec' \
   -d '{"from_account_id": 2, "to_account_id": 3, "amount_cents": 2500, "description": "rent"}'
 # {"id":"17c3…","kind":"transfer","entries":[{"account_id":2,"amount_cents":-2500,…},
 #                                           {"account_id":3,"amount_cents":2500,…}],…}
@@ -56,6 +58,13 @@ curl -s -X POST localhost:8000/transfers -H 'content-type: application/json' \
 A transfer locks both accounts (`SELECT … FOR UPDATE`, always in ascending id order,
 so two opposite transfers cannot deadlock), checks them, and writes one transaction,
 two entries and both balances in a single database transaction.
+
+**Retries are safe.** Every transfer carries an `Idempotency-Key`. Sending the same
+key and body again returns the original response byte for byte, with
+`Idempotent-Replayed: true`, and moves no money. The same key with a different body is
+a 422. The key is recorded in the same database transaction as the entries, so a
+crash can never leave one without the other. Rejected transfers don't use up the key.
+See [ADR 0003](docs/adr/0003-idempotency.md).
 
 Money is always integer cents. New accounts start at 0: a body that tries to set
 `balance_cents` or `is_system` is rejected. Every error is `application/problem+json`
@@ -69,6 +78,7 @@ uv run pytest                                      # tests (Docker needed: real 
 uv run ruff check . && uv run ruff format --check .
 uv run mypy                                        # strict
 uv run pre-commit install                          # run the above on every commit
+uv run ledger purge-idempotency-keys --older-than 24h   # delete expired idempotency keys
 ```
 
 ## Database

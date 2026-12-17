@@ -54,3 +54,23 @@ convert currency.
 **422.** The source account does not allow overdraft and its balance is lower than
 the amount. Nothing was written, so the same request can be retried once the
 account has been funded.
+
+## idempotency-key-required
+
+**400.** `POST /transfers` was sent without an `Idempotency-Key` header. Generate a
+unique key (e.g. a UUID) per logical request and reuse it for every retry of that request.
+
+## idempotency-key-invalid
+
+**400.** The `Idempotency-Key` header is empty, longer than 255 characters, or
+contains characters other than visible ASCII.
+
+## idempotency-key-in-use
+
+**409.** Another request with the same key is being processed right now. Retry
+shortly: once it finishes, the retry gets its saved response.
+
+## idempotency-key-reused
+
+**422.** The key was already used for a request with a different body (or a
+different endpoint). Nothing was written. Use a new key for a new request.

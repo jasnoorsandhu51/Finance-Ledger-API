@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import psycopg
@@ -91,5 +92,23 @@ def post_transaction(conn: Conn, legs: Sequence[tuple[int, int]]) -> UUID:
 
 def count(conn: Conn, table: str) -> int:
     row = conn.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def snapshot(conn: Conn) -> dict[str, Any]:
+    """Everything a transfer could write. Equal snapshots = the database is unchanged."""
+    conn.rollback()  # end any earlier read transaction so we see the latest commits
+    return {
+        "transactions": count(conn, "transactions"),
+        "entries": count(conn, "entries"),
+        "idempotency_keys": count(conn, "idempotency_keys"),
+        "balances": dict(conn.execute("SELECT id, balance_cents FROM accounts").fetchall()),
+    }
+
+
+def ledger_total(conn: Conn) -> int:
+    conn.rollback()
+    row = conn.execute("SELECT COALESCE(SUM(balance_cents), 0) FROM accounts").fetchone()
     assert row is not None
     return int(row[0])

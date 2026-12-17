@@ -4,7 +4,6 @@ import uuid
 from typing import Any
 
 import httpx2 as httpx
-from fastapi.testclient import TestClient
 
 from ledger.errors import PROBLEM_JSON, PROBLEM_TYPE_BASE
 
@@ -21,7 +20,7 @@ def assert_problem(resp: httpx.Response, status: int, slug: str | None) -> dict[
     return body
 
 
-def create_account(client: TestClient, **body: Any) -> dict[str, Any]:
+def create_account(client: httpx.Client, **body: Any) -> dict[str, Any]:
     resp = client.post("/accounts", json={"name": "Alice", "currency": "USD", **body})
     assert resp.status_code == 201, resp.text
     data: dict[str, Any] = resp.json()
@@ -33,7 +32,7 @@ def key_header(key: str | None = None) -> dict[str, str]:
 
 
 def transfer(
-    client: TestClient, src: int, dst: int, amount: int, *, key: str | None = None, **extra: Any
+    client: httpx.Client, src: int, dst: int, amount: int, *, key: str | None = None, **extra: Any
 ) -> httpx.Response:
     """POST /transfers with the given Idempotency-Key, or a fresh one."""
     return client.post(
@@ -43,7 +42,7 @@ def transfer(
     )
 
 
-def fund(client: TestClient, account_id: int, amount: int) -> dict[str, Any]:
+def fund(client: httpx.Client, account_id: int, amount: int) -> dict[str, Any]:
     """Bring money into the ledger: a transfer from the system funding account."""
     resp = transfer(client, SYSTEM_ACCOUNT_ID, account_id, amount)
     assert resp.status_code == 201, resp.text
@@ -51,14 +50,14 @@ def fund(client: TestClient, account_id: int, amount: int) -> dict[str, Any]:
     return data
 
 
-def balance(client: TestClient, account_id: int) -> int:
+def balance(client: httpx.Client, account_id: int) -> int:
     resp = client.get(f"/accounts/{account_id}/balance")
     assert resp.status_code == 200, resp.text
     return int(resp.json()["balance_cents"])
 
 
 def reverse(
-    client: TestClient, transaction_id: str, *, key: str | None = None, **body: Any
+    client: httpx.Client, transaction_id: str, *, key: str | None = None, **body: Any
 ) -> httpx.Response:
     """POST /transactions/{id}/reversals with the given Idempotency-Key, or a fresh one."""
     return client.post(

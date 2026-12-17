@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -16,6 +16,12 @@ class Settings(BaseSettings):
         extra="ignore",  # .env also holds POSTGRES_* vars for docker compose
         frozen=True,
     )
+
+    # The API connects as ledger_app, never as the owner role.
+    database_url: SecretStr
+    # Applied per transaction with SET LOCAL (see db.py). Milliseconds.
+    db_lock_timeout_ms: int = Field(default=5_000, gt=0)
+    db_statement_timeout_ms: int = Field(default=10_000, gt=0)
 
     log_level: LogLevel = "INFO"
     log_json: bool = True

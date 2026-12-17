@@ -30,6 +30,8 @@ Interactive API docs: <http://localhost:8000/docs>.
 | `POST /accounts` | 201 + `Location` | 422 |
 | `GET /accounts/{id}` | 200 (includes `balance_cents`) | 404 · 422 |
 | `GET /accounts/{id}/balance` | 200 | 404 · 422 |
+| `POST /transfers` | 201 + `Location` | 404 account · 422 insufficient funds / same account / currency mismatch / validation |
+| `GET /transactions/{id}` | 200 (with its entries) | 404 · 422 |
 | `GET /healthz` | 200 | |
 
 ```bash
@@ -38,6 +40,22 @@ curl -s -X POST localhost:8000/accounts \
 # {"id":2,"name":"Alice","currency":"USD","allow_overdraft":false,"is_system":false,
 #  "balance_cents":0,"created_at":"..."}
 ```
+
+Money enters the ledger only by a transfer from the system funding account (id 1,
+which is allowed to go negative), so all balances always sum to 0:
+
+```bash
+curl -s -X POST localhost:8000/transfers -H 'content-type: application/json' \
+  -d '{"from_account_id": 1, "to_account_id": 2, "amount_cents": 10000}'
+curl -s -X POST localhost:8000/transfers -H 'content-type: application/json' \
+  -d '{"from_account_id": 2, "to_account_id": 3, "amount_cents": 2500, "description": "rent"}'
+# {"id":"17c3…","kind":"transfer","entries":[{"account_id":2,"amount_cents":-2500,…},
+#                                           {"account_id":3,"amount_cents":2500,…}],…}
+```
+
+A transfer locks both accounts (`SELECT … FOR UPDATE`, always in ascending id order,
+so two opposite transfers cannot deadlock), checks them, and writes one transaction,
+two entries and both balances in a single database transaction.
 
 Money is always integer cents. New accounts start at 0: a body that tries to set
 `balance_cents` or `is_system` is rejected. Every error is `application/problem+json`

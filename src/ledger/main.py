@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import FastAPI
 
-from ledger.api import accounts, health
+from ledger.api import accounts, health, transactions, transfers
 from ledger.config import Settings, get_settings
 from ledger.db import Database
 from ledger.errors import (
@@ -45,4 +45,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(accounts.router)
+    app.include_router(transfers.router)
+    app.include_router(transactions.router)
     return app

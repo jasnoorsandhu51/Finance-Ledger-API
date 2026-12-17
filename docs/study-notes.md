@@ -491,6 +491,115 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 
 ---
 
+## Phase 6: Read paths & reversals (ADR 0004)
+
+### 40. Keyset pagination, not OFFSET
+- **What:** `WHERE account_id = :id AND id < :cursor ORDER BY id DESC LIMIT :limit + 1`.
+  Served by the `(account_id, id DESC)` index: a range scan that starts at the cursor.
+- **Why:** `OFFSET 5000` reads and throws away 5,000 rows, so deep pages get slower.
+  Worse, it is **unstable**: an insert between two requests shifts every row by one,
+  so the client sees a duplicate (or, newest-first with deletes, skips one). A cursor
+  says "older than *this row*", which doesn't move.
+- **`limit + 1`:** fetch one extra row to know whether a next page exists, without a
+  `COUNT(*)`. Exactly `limit` rows left → `next_cursor = null`. Tested.
+- **Rejected:** OFFSET (above); page numbers (same problem); a timestamp cursor
+  (`created_at` isn't unique: two entries of one transaction share it).
+- **Interview:** "Keyset pagination is O(page size) at any depth and stable under
+  concurrent inserts, because the cursor names a row, not a position."
+
+### 41. Why the walk can't miss an entry that commits late
+- Identity ids are handed out at INSERT time, but transactions can **commit** in a
+  different order. In general, id 100 could become visible after id 101, and a client
+  that already paged past 101 would never see 100.
+- **Here it can't happen per account:** every entry for an account is written while
+  holding that account's `FOR UPDATE` lock, and the lock is held until COMMIT. So for
+  one account, entry ids are assigned **in commit order**. A new entry always gets a
+  higher id than everything already visible, and lands *before* the walk's start.
+- Tested: walk 100 entries with `limit=7`, funding the account between every page →
+  exactly the original 100, once each, in order.
+- **Interview:** "The row lock that prevents double spending also makes per-account ids
+  monotonic in commit order, and that is what makes the keyset walk safe."
+
+### 42. Opaque cursor
+- base64url of the last id, no padding. Opaque = clients pass it back unchanged; we
+  can change the format later (add a direction, a version) without breaking them.
+- We accept **only the exact form we produce**: decode, check it's a positive BIGINT
+  in canonical digits, then re-encode and compare. Python's base64 decoder silently
+  skips junk characters, so without the round trip `MT.A` would decode like `MTA`.
+- A bad cursor is **400** `invalid-cursor` (the client sent something we never issued),
+  a bad `limit` is 422 like every other validation error.
+- Not signed: a forged cursor can only skip ahead in an account you can already read.
+  With auth, you would sign it (HMAC) or bind it to the account.
+
+### 43. Running balance with a window function
+- `SUM(amount_cents) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`
+  = the account's balance right after each entry. The newest entry's value equals the
+  cached `balance_cents`. Tested across page boundaries.
+- `WHERE id < cursor` only removes **later** entries, so every running sum is still
+  complete. (WHERE runs before window functions.)
+- `CAST(... AS BIGINT)`: `SUM(bigint)` returns NUMERIC, which psycopg turns into a Python
+  `Decimal`. Every value is a balance the account really had, so it fits in BIGINT.
+- **Trade-off:** the window reads all of the account's entries older than the cursor, so
+  a page costs O(history), not O(page). Fine at this size. At scale: store
+  `balance_after_cents` on each entry at write time (we already hold the account lock
+  and know the new balance), and have `reconcile` check it.
+
+### 44. Reversals: a new transaction, never an edit
+- Negate every entry of the original into a new `kind='reversal'` transaction with
+  `reverses_id` set. History stays append-only; both rows are visible forever.
+- Rules: whole transaction only; at most once (`UNIQUE (reverses_id)`); a reversal can't
+  be reversed (post a new transfer instead); overdraft rules still apply.
+- **"Would overdraft" is a real case:** Bob receives 25.00 and spends it. Reversing the
+  original would take 25.00 from an empty non-overdraft account → 422. Fund Bob and
+  retry with **the same key**: it works, because failures aren't stored (decision 35).
+
+### 45. Check "already reversed" after locking
+- Order: read the original (immutable, no lock needed) → lock its accounts (ascending
+  id) → **then** check `reverses_id` → check funds → write.
+- **Why after:** two reversals of one transaction lock the same accounts. The second
+  waits; when it gets the locks, the first has committed, and the second's next
+  statement (new snapshot under READ COMMITTED) sees it → 409. Same idea as checking
+  funds after `FOR UPDATE` (decision 25).
+- **Backstop:** `UNIQUE (reverses_id)`. The unique violation (constraint
+  `transactions_reverses_id_key`) is mapped to 409; any other integrity error stays a 500.
+- **Tested:** a deterministic race (first reversal holds the locks, second runs in a
+  thread, the test waits until `pg_locks` shows it blocked, then commits the first →
+  second raises `already reversed`), plus the backstop with the check faked out.
+- Why no `FOR UPDATE` on the original transaction row? `ledger_app` has no UPDATE on
+  `transactions`, and Postgres requires UPDATE privilege for row locks. Locking the
+  accounts serialises reversals anyway.
+
+### 46. One write path, one idempotency wrapper
+- `services/posting.py::write_transaction` is the only code that inserts transactions,
+  entries and balance updates. Transfers and reversals both call it, so the atomicity
+  test (crash after the 1st balance update) now covers both.
+- `api/idempotent.py::idempotent_write` runs steps 1, 2, 6 + logging + canonical
+  rendering around any write. A new money-moving endpoint can't forget a step.
+- The reversal's request hash uses the **parsed** UUID in the path: an upper-case id
+  in the URL is the same request, not a key-reuse 422. No body, `{}` and
+  `{"description": null}` are also the same request.
+
+### Gotchas hit in Phase 6
+- **Backstop test that tested the wrong guard.** After the first reversal Bob was back
+  to 0, so the faked second reversal was stopped by the *funds* check, not the unique
+  constraint. Fund Bob first so the only thing left to stop it is the constraint.
+- **`pg_stat_activity` hides other roles' wait events** from a non-superuser; to wait
+  until a session is blocked, poll `pg_locks WHERE NOT granted` (visible to everyone).
+- **A thread pool + an open transaction deadlocks the test itself** if the pool's
+  `with` block closes (it waits for the thread) before the transaction commits (which
+  the thread waits for). Commit first, then collect the result.
+- **A broken cursor hung the suite.** With the `id < cursor` filter removed, every page
+  is the first page, and the test's "follow next_cursor" loop never ended. The walk
+  helper now gives up after 1,000 pages and fails.
+- **Mutation checks** (each guard removed, red tests): already-reversed check (3),
+  unique-violation → 409 mapping (1), reversal funds check (1), reversal-of-reversal
+  check (1), cursor filter ignored (4), `<=` instead of `<` (4), no `limit + 1` (5),
+  no cursor round-trip check (2). Without the already-reversed check, the second
+  reversal is usually stopped by the funds check (a 422 rather than a 409): the
+  backstops stack.
+
+---
+
 ## Practice questions so far
 1. Why sync endpoints for a ledger? What would make you switch to async?
 2. What problem does SERIALIZABLE solve that `FOR UPDATE` doesn't?
@@ -517,3 +626,9 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 23. A transfer failed with insufficient funds. Can the client retry with the same key? Why?
 24. Two different keys hash to the same advisory lock number. What happens?
 25. How do you make a replay byte-identical when the body is stored as JSONB?
+26. Why keyset pagination over OFFSET? Show an insert that makes OFFSET return a duplicate.
+27. Identity ids aren't assigned in commit order. Why is the keyset walk still safe here?
+28. Why must the cursor be opaque? What do you accept, and why the round-trip check?
+29. How is the running balance computed, what does a page cost, and how would you make it O(page)?
+30. Two reversals of the same transaction arrive at once with different keys. Walk through it.
+31. Why can't a reversal be reversed? Why reject a reversal that would overdraw?

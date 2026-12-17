@@ -40,6 +40,22 @@ The submitted values are not echoed back.
 
 **404.** No transaction has the given id.
 
+## transaction-already-reversed
+
+**409.** The transaction has already been reversed (by a request with a different
+`Idempotency-Key`). A transaction can be reversed only once. Retrying the *original*
+reversal request with its own key returns that reversal again.
+
+## reversal-not-reversible
+
+**422.** The transaction is itself a reversal. Reversals cannot be reversed; to redo
+the original movement, post a new transfer.
+
+## invalid-cursor
+
+**400.** The `cursor` query parameter is not a `next_cursor` value this API returned.
+Cursors are opaque: pass them back unchanged, never build or edit one.
+
 ## same-account
 
 **422.** A transfer's `from_account_id` and `to_account_id` are the same account.
@@ -52,12 +68,14 @@ convert currency.
 ## insufficient-funds
 
 **422.** The source account does not allow overdraft and its balance is lower than
-the amount. Nothing was written, so the same request can be retried once the
-account has been funded.
+the amount. For a reversal: an account that does not allow overdraft would go
+negative (it has spent the money the reversal would take back). Nothing was written,
+so the same request can be retried once the account has been funded.
 
 ## idempotency-key-required
 
-**400.** `POST /transfers` was sent without an `Idempotency-Key` header. Generate a
+**400.** `POST /transfers` or `POST /transactions/{id}/reversals` was sent without an
+`Idempotency-Key` header. Generate a
 unique key (e.g. a UUID) per logical request and reuse it for every retry of that request.
 
 ## idempotency-key-invalid

@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ledger.schemas import MAX_AMOUNT_CENTS, Account
-from ledger.services import locking
+from ledger.services import locking, posting
 from ledger.services import transfers as transfers_service
 from tests.http import (
     SYSTEM_ACCOUNT_ID,
@@ -224,7 +224,7 @@ def test_failure_after_partial_writes_rolls_everything_back(
     client: TestClient, owner_conn: Conn, alice: int, bob: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Crash after the transaction, both entries and one balance update are written."""
-    real = transfers_service._apply_to_balance
+    real = posting._apply_to_balance
     calls = 0
 
     def crash_on_second_call(*args: Any) -> None:
@@ -234,7 +234,7 @@ def test_failure_after_partial_writes_rolls_everything_back(
             raise RuntimeError("simulated crash mid-transfer")
         real(*args)
 
-    monkeypatch.setattr(transfers_service, "_apply_to_balance", crash_on_second_call)
+    monkeypatch.setattr(posting, "_apply_to_balance", crash_on_second_call)
     before = snapshot(owner_conn)
 
     assert_problem(transfer(client, alice, bob, 2_500), 500, None)

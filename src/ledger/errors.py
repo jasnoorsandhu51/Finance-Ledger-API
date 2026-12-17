@@ -108,8 +108,38 @@ class InsufficientFundsError(ProblemError):
     slug = "insufficient-funds"
     title = "Insufficient funds"
 
-    def __init__(self, account_id: int) -> None:
-        super().__init__(f"Account {account_id} does not have enough funds for this transfer.")
+    def __init__(self, account_id: int, operation: str = "transfer") -> None:
+        super().__init__(f"Account {account_id} does not have enough funds for this {operation}.")
+
+
+class TransactionAlreadyReversedError(ProblemError):
+    status = 409
+    slug = "transaction-already-reversed"
+    title = "Transaction already reversed"
+
+    def __init__(self, transaction_id: UUID) -> None:
+        super().__init__(f"Transaction {transaction_id} has already been reversed.")
+
+
+class ReversalNotReversibleError(ProblemError):
+    status = 422
+    slug = "reversal-not-reversible"
+    title = "A reversal cannot be reversed"
+
+    def __init__(self, transaction_id: UUID) -> None:
+        super().__init__(
+            f"Transaction {transaction_id} is a reversal. "
+            "To redo the original, post a new transfer."
+        )
+
+
+class InvalidCursorError(ProblemError):
+    status = 400
+    slug = "invalid-cursor"
+    title = "Invalid pagination cursor"
+
+    def __init__(self) -> None:
+        super().__init__("`cursor` must be a `next_cursor` value returned by this endpoint.")
 
 
 class IdempotencyKeyRequiredError(ProblemError):

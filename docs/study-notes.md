@@ -600,6 +600,90 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 
 ---
 
+## Phase 7: Concurrency proof
+
+### 47. Test the real thing: uvicorn in a subprocess, two workers
+- The suite starts `uvicorn ledger.main:create_app --factory --workers 2` on a free port and
+  hits it over real HTTP with `httpx.AsyncClient`. TestClient runs the app in-process,
+  in one event loop, which hides threadpool and connection-pool behaviour.
+- **Two worker processes** on purpose: if correctness depended on anything in Python
+  memory (a `threading.Lock`, a cache), two processes would break it. The only shared
+  thing is Postgres, which is the point: the locks live in the database.
+- Runs in an empty temp directory so a developer's `.env` can't leak into the server.
+- Session-scoped: the server holds no state, so per-test `TRUNCATE` is enough.
+- The server's JSON log goes to a file; each test asserts there are no `error` records
+  since it started (an unhandled exception = a 500).
+
+### 48. The storm test and what it asserts
+- 10 accounts (2 may overdraw), each funded with 200.00; then N = 1,000 random transfers
+  (random pair, 0.01–100.00) from 50 concurrent clients. Amounts are large next to the
+  balances, so insufficient-funds rejections really happen (~15%).
+- Asserts, in order:
+  1. every response is 201 or 422 `insufficient-funds` (no 500 = no deadlock, no lock
+     timeout, no constraint violation), and only non-overdraft accounts are ever short;
+  2. exactly one transaction and two entries per 201, nothing for a 422;
+  3. the 10 balances still sum to the same total, and each equals initial + the sum of
+     the entries in the 201 responses (a client-side model);
+  4. no non-overdraft balance is negative;
+  5. reconciliation: every cached balance = SUM(entries), every transaction sums to 0,
+     the ledger total is 0.
+- **Reproducible:** the seed is random but printed in every assertion message;
+  `LEDGER_STORM_SEED=… uv run pytest tests/concurrency/test_storm.py` replays it.
+  `LEDGER_STORM_N` and `LEDGER_STORM_CONCURRENCY` scale it up locally.
+- **Interview:** "I don't just assert no errors. I rebuild every balance from the
+  successful responses and check it against the database, and I check the cached
+  balances against the entries."
+
+### 49. Opposite directions: the deadlock worst case
+- 300 A→B and 300 B→A transfers, interleaved, 50 at a time. Every transfer needs both rows.
+  With locks taken in (from, to) order, each opposite pair can deadlock.
+- Result: 600 × 201, balances back where they started, no errors.
+
+### 50. A negative control: prove the test *could* fail
+- A test that always passes proves nothing. So: two raw-SQL transactions as `ledger_app`
+  lock A then B, and B then A, with a barrier in between. Postgres detects the cycle
+  (after `deadlock_timeout`, 1 s) and aborts exactly one with `DeadlockDetected`.
+- `lock_timeout` is set to 10 s in that test, so the deadlock detector fires first
+  (otherwise we'd get `LockNotAvailable` and prove something else).
+- **Interview:** "I keep a test that deliberately locks in the wrong order and asserts
+  Postgres deadlocks. It shows the scenario is real and that the suite would see it."
+
+### 51. Races on one request
+- **Same key ×20 at once:** exactly one transaction and one key row. Every other copy
+  is a 409 `idempotency-key-in-use` (it arrived while the first was in flight) or a
+  201 replay with the same id (it arrived after the commit).
+- **Same transfer reversed ×20 with different keys:** idempotency can't help, so the
+  account locks + already-reversed check must. Exactly one 201, nineteen 409
+  `transaction-already-reversed`, one reversal row.
+
+### Gotchas hit in Phase 7
+- **Readiness check:** with `--workers`, the uvicorn supervisor binds the socket before
+  starting workers, so connections just queue. One `/healthz` 200 is enough; you can't
+  (and needn't) prove each worker is up.
+- **S311 (ruff):** a seeded `random.Random` is flagged as "not cryptographic". It's test
+  data that must be reproducible; one targeted `noqa` with the reason, not a rule change.
+- **Failure is slow, not hung.** With a locking bug, each failing request waits out
+  `deadlock_timeout` (1 s) or `lock_timeout` (5 s), so a broken build takes minutes
+  instead of seconds. Still red, so acceptable; don't "fix" it by lowering the
+  timeouts, which would make a healthy-but-slow CI runner flaky.
+- **Mutation checks** (each change made, suite rerun):
+  - lock in request order (from, to) → storm **and** opposite-direction tests red (500s
+    from `DeadlockDetected`);
+  - no `FOR UPDATE` → storm red (500s: deadlocks on the UPDATEs, and stale funds checks
+    hitting the overdraft CHECK);
+  - no advisory lock → **still green**: the `idempotency_keys` PK backstop turns the
+    duplicates into 409s. Remove the PK → 409 mapping too → red (500s);
+  - no already-reversed check → **still green**: `UNIQUE (reverses_id)` backstop. Remove its
+    mapping too → red.
+  The two "still green" results are the backstops doing their job; each layer is
+  covered by its own targeted test in `tests/integration`.
+- **Results (Apple M2, 8 GB, Postgres 16 in Docker, client and server on one laptop):**
+  10/10 storm runs green with 10 different seeds; 276–494 req/s, p95 286–641 ms.
+  One run with N = 10,000 and 100 clients: 9,570 committed, 430 insufficient funds,
+  0 errors, 510 req/s. This is a correctness test, not a benchmark (Phase 10).
+
+---
+
 ## Practice questions so far
 1. Why sync endpoints for a ledger? What would make you switch to async?
 2. What problem does SERIALIZABLE solve that `FOR UPDATE` doesn't?
@@ -632,3 +716,7 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 29. How is the running balance computed, what does a page cost, and how would you make it O(page)?
 30. Two reversals of the same transaction arrive at once with different keys. Walk through it.
 31. Why can't a reversal be reversed? Why reject a reversal that would overdraw?
+32. How do you prove a concurrency test would catch a deadlock if one were possible?
+33. Why run the test server with two worker processes?
+34. Your storm test passes. What exactly did it prove, and what did it not prove?
+35. Remove the advisory lock. Does the idempotency race test fail? Why or why not?

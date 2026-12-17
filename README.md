@@ -89,10 +89,41 @@ Money is always integer cents. New accounts start at 0: a body that tries to set
 ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)); the types are listed in
 [docs/problems.md](docs/problems.md).
 
+## Concurrency proof
+
+`tests/concurrency` starts a real `uvicorn` server (two worker processes, so no lock
+can hide in Python memory) and attacks it over HTTP:
+
+- **Storm:** 1,000 random transfers between 10 accounts from 50 concurrent clients.
+  Every response is a 201 or a clean 422 `insufficient-funds`, never a 500. Every
+  balance equals the sum of the successful responses, no account that may not overdraw
+  is negative, every cached balance equals the sum of its entries, and the ledger
+  still sums to 0. It passed 10 runs in a row, each with a different random seed.
+- **Opposite directions:** 300 A→B and 300 B→A transfers interleaved: 600 × 201, no deadlocks.
+- **Negative control:** two raw-SQL transactions that lock in the *wrong* order do
+  deadlock (`DeadlockDetected`). This shows the scenario is real and that the tests would see it.
+- **Races:** the same `Idempotency-Key` sent 20 times at once moves money once. 20
+  reversals of one transfer with different keys produce exactly one reversal.
+
+| Run | Result |
+|---|---|
+| 1,000 transfers, 50 clients (×10 runs) | 0 errors; 276–494 req/s; p95 286–641 ms |
+| 10,000 transfers, 100 clients | 9,570 committed, 430 insufficient funds, 0 errors; 510 req/s; p50 164 ms, p95 434 ms |
+
+Measured on an Apple M2 laptop (8 GB) with Postgres 16 in Docker and the load generator
+on the same machine. These are correctness runs, not a tuned benchmark.
+
+```bash
+uv run pytest tests/concurrency -s                      # prints the storm summary
+LEDGER_STORM_N=10000 LEDGER_STORM_CONCURRENCY=100 uv run pytest tests/concurrency/test_storm.py -s
+LEDGER_STORM_SEED=<seed> uv run pytest tests/concurrency/test_storm.py   # replay a failure
+```
+
 ## Development
 
 ```bash
 uv run pytest                                      # tests (Docker needed: real Postgres)
+uv run pytest -m "not slow"                        # skip the concurrency suite
 uv run ruff check . && uv run ruff format --check .
 uv run mypy                                        # strict
 uv run pre-commit install                          # run the above on every commit

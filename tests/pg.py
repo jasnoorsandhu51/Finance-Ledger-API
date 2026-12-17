@@ -112,3 +112,49 @@ def ledger_total(conn: Conn) -> int:
     row = conn.execute("SELECT COALESCE(SUM(balance_cents), 0) FROM accounts").fetchone()
     assert row is not None
     return int(row[0])
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    """What `ledger reconcile` (Phase 9) will check, as plain SQL for the tests."""
+
+    # (account_id, cached balance_cents, SUM of its entries)
+    balance_mismatches: list[tuple[int, int, int]]
+    # transaction ids whose entries do not sum to zero
+    unbalanced_transactions: list[UUID]
+    ledger_total: int
+
+    @property
+    def ok(self) -> bool:
+        return (
+            not self.balance_mismatches
+            and not self.unbalanced_transactions
+            and (self.ledger_total == 0)
+        )
+
+
+def reconcile(conn: Conn) -> Reconciliation:
+    conn.rollback()
+    # One REPEATABLE READ snapshot, so the three checks see the same data.
+    conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    try:
+        mismatches = conn.execute("""
+            SELECT a.id, a.balance_cents, COALESCE(SUM(e.amount_cents), 0)::bigint
+              FROM accounts a LEFT JOIN entries e ON e.account_id = a.id
+             GROUP BY a.id
+            HAVING a.balance_cents <> COALESCE(SUM(e.amount_cents), 0)
+             ORDER BY a.id
+        """).fetchall()
+        unbalanced = conn.execute("""
+            SELECT transaction_id FROM entries
+             GROUP BY transaction_id HAVING SUM(amount_cents) <> 0
+        """).fetchall()
+        total = conn.execute("SELECT COALESCE(SUM(balance_cents), 0) FROM accounts").fetchone()
+    finally:
+        conn.rollback()
+    assert total is not None
+    return Reconciliation(
+        balance_mismatches=[(int(a), int(b), int(c)) for a, b, c in mismatches],
+        unbalanced_transactions=[UUID(str(r[0])) for r in unbalanced],
+        ledger_total=int(total[0]),
+    )

@@ -35,3 +35,22 @@ The submitted values are not echoed back.
 ## account-not-found
 
 **404.** No account has the given id.
+
+## transaction-not-found
+
+**404.** No transaction has the given id.
+
+## same-account
+
+**422.** A transfer's `from_account_id` and `to_account_id` are the same account.
+
+## currency-mismatch
+
+**422.** The two accounts of a transfer hold different currencies. Transfers never
+convert currency.
+
+## insufficient-funds
+
+**422.** The source account does not allow overdraft and its balance is lower than
+the amount. Nothing was written, so the same request can be retried once the
+account has been funded.

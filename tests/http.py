@@ -55,3 +55,14 @@ def balance(client: TestClient, account_id: int) -> int:
     resp = client.get(f"/accounts/{account_id}/balance")
     assert resp.status_code == 200, resp.text
     return int(resp.json()["balance_cents"])
+
+
+def reverse(
+    client: TestClient, transaction_id: str, *, key: str | None = None, **body: Any
+) -> httpx.Response:
+    """POST /transactions/{id}/reversals with the given Idempotency-Key, or a fresh one."""
+    return client.post(
+        f"/transactions/{transaction_id}/reversals",
+        json=body or None,
+        headers=key_header(key),
+    )

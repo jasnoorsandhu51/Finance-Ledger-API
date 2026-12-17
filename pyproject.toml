@@ -58,6 +58,8 @@ warn_required_dynamic_aliases = true
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 xfail_strict = true
+# A warning is a bug report (e.g. SQLAlchemy schema mismatches); fail on it.
+filterwarnings = ["error"]
 markers = [
     "slow: concurrency / property suites (deselect with -m 'not slow')",
 ]

@@ -3,26 +3,9 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from ledger.errors import PROBLEM_JSON, PROBLEM_TYPE_BASE
+from tests.http import assert_problem
+from tests.http import create_account as _create
 from tests.pg import Conn
-
-
-def _create(client: TestClient, **body: Any) -> dict[str, Any]:
-    resp = client.post("/accounts", json={"name": "Alice", "currency": "USD", **body})
-    assert resp.status_code == 201, resp.text
-    data: dict[str, Any] = resp.json()
-    return data
-
-
-def assert_problem(resp: Any, status: int, slug: str | None) -> dict[str, Any]:
-    assert resp.status_code == status
-    assert resp.headers["content-type"] == PROBLEM_JSON
-    body: dict[str, Any] = resp.json()
-    assert body["status"] == status
-    assert body["type"] == (PROBLEM_TYPE_BASE + slug if slug else "about:blank")
-    assert body["title"]
-    return body
-
 
 # ---------------------------------------------------------------- create
 

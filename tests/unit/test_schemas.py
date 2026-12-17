@@ -3,7 +3,7 @@ from typing import Any
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from ledger.schemas import MAX_AMOUNT_CENTS, AccountCreate, AmountCents
+from ledger.schemas import MAX_AMOUNT_CENTS, AccountCreate, AmountCents, TransferCreate
 
 amount = TypeAdapter(AmountCents)
 
@@ -62,3 +62,36 @@ def test_account_create_strips_name_and_defaults_overdraft() -> None:
 def test_account_create_rejects(body: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         AccountCreate.model_validate(body)
+
+
+VALID_TRANSFER = {"from_account_id": 2, "to_account_id": 3, "amount_cents": 100}
+
+
+def test_transfer_create_accepts_a_valid_body() -> None:
+    t = TransferCreate.model_validate({**VALID_TRANSFER, "description": "rent"})
+    assert (t.from_account_id, t.to_account_id, t.amount_cents, t.description) == (
+        2,
+        3,
+        100,
+        "rent",
+    )
+    assert TransferCreate.model_validate(VALID_TRANSFER).description is None
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"from_account_id": "2"},
+        {"to_account_id": 3.0},
+        {"to_account_id": 0},
+        {"amount_cents": 1.5},
+        {"amount_cents": "100"},
+        {"amount_cents": False},
+        {"description": 7},
+        {"description": "x" * 501},
+        {"idempotency_key": "abc"},
+    ],
+)
+def test_transfer_create_rejects(override: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        TransferCreate.model_validate({**VALID_TRANSFER, **override})

@@ -51,6 +51,10 @@ def test_account_create_strips_name_and_defaults_overdraft() -> None:
         {"name": "x" * 201, "currency": "USD"},
         {"name": 42, "currency": "USD"},
         {"name": "a\x00b", "currency": "USD"},  # Postgres TEXT cannot store NUL
+        {"name": "0\x1f", "currency": "USD"},  # control character (found by Hypothesis)
+        {"name": "Alice\nBob", "currency": "USD"},
+        {"name": "a\x7fb", "currency": "USD"},  # DEL
+        {"name": "a\x85b", "currency": "USD"},  # C1 control (NEL) inside the name
         {"name": "a", "currency": "usd"},
         {"name": "a", "currency": "US"},
         {"name": "a", "currency": "USDT"},

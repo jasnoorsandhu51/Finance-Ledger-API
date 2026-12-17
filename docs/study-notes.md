@@ -684,6 +684,107 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 
 ---
 
+## Phase 8: Property-based tests
+
+### 52. A stateful test against a model, not hand-picked examples
+- Example tests check the cases I thought of. A Hypothesis `RuleBasedStateMachine`
+  generates **sequences** of API calls (create account, fund, transfer, retry, reuse a
+  key, reverse, bad requests) and checks every response against a **model**: a plain
+  in-memory dict of balances, transactions and saved keys (`tests/property/model.py`).
+- The model is deliberately dumb: no SQL, no locks, ~100 lines. If the API and the model
+  disagree, one of them is wrong, and the model is small enough to trust.
+- On a failure Hypothesis **shrinks** the run to the shortest sequence that still fails
+  and prints it as code (`state.create_account(...)`), plus a `@reproduce_failure`
+  blob to replay it exactly.
+- **Interview:** "I describe the ledger twice, once as the real system and once as a
+  ten-line-per-rule model, and let Hypothesis search for a sequence where they differ."
+
+### 53. What is checked after every step
+- **Against the model:** every balance, the number of transactions, entries and
+  idempotency keys (a failed request must leave no key behind), no illegal negative balance.
+- **Against the entries alone** (no model): every cached balance = `SUM(entries)`, every
+  transaction sums to 0, the ledger sums to 0. Same SQL the storm test uses.
+- **Per response:** status and problem `type` match the model's prediction; a new 201
+  has the predicted entries, `kind`, `reverses_id` and description; a replay is
+  **byte-identical** to the first response and has `Idempotent-Replayed: true`.
+
+### 54. The model predicts errors in the same order as the code
+- The first failing check wins, so the model mirrors the order: known key (replay /
+  `idempotency-key-reused`) → same account → unknown account → currency → funds; for a
+  reversal: unknown → is a reversal → already reversed → funds.
+- `Request.fingerprint` = path + canonical body with `description` defaulted to null,
+  because that is what the server hashes (the *validated* body).
+
+### 55. Making the runs reach the interesting cases
+- A first version mostly produced `same-account` (at the start the only account is the
+  system account, so src = dst) and 404s (each bad-input rule was as likely as a real
+  transfer). Fixes: transfers draw two *distinct* accounts; all bad inputs share one
+  `invalid_request` rule.
+- Edge amounts: an amount strategy that can also say "exactly the source's balance" or
+  "balance + 1", resolved at the moment of the transfer. Plain random integers almost
+  never land on those edges.
+- The test counts every response kind and prints them with `-s`
+  (`transfer committed: 322, transfer replay: 52, reversal transaction-already-reversed: 12 …`),
+  so I can *see* that every outcome is reached, not just hope.
+
+### 56. Mutation checks: does it catch real bugs?
+Each bug injected into app code on its own, suite rerun:
+- funds check gone (transfer or reversal) → caught (500 from the DB CHECK);
+- replay ignores the body hash → caught; `sort_keys=False` in canonical JSON → caught
+  (the replay comes back from JSONB in a different key order);
+- currency check gone → caught; reversing a reversal allowed → caught;
+- failed request saves its key (burns it) → caught;
+- **funds check `<` → `<=`** (an exact-balance transfer rejected) → **survived**. A random
+  transfer only reaches the funds check if the source has money, may not overdraw,
+  *and* the destination has the same currency. Added a targeted rule,
+  `spend_whole_balance`, that picks exactly such a pair. Now caught 5/5 with a fresh
+  Hypothesis database each time.
+- **Lesson:** "it passed" means nothing until you've seen it fail on a bug. Clear
+  `.hypothesis/` when doing this, or you're only replaying the last failure.
+
+### 57. The bug it found: invisible control characters in names
+- First real run, shrunk to one step: `create_account(name='0\x1f')`. The API stored
+  `'0\x1f'`; the model expected `'0'`.
+- `\x1f` (ASCII "unit separator") is a control character. Python's `str.strip()` treats
+  `\x1c`–`\x1f` as whitespace; Pydantic's `strip_whitespace` (Rust, Unicode `White_Space`)
+  does not. So the name the API stored depended on which "strip" you asked, and
+  `"Alice\x1f"` was accepted and displays exactly like `"Alice"`.
+- **Fix:** an account name is a one-line label, so control characters (C0, DEL, C1) are
+  now rejected with 422. Descriptions are free text and still allow them (only NUL is
+  rejected, because Postgres can't store it).
+- Pinned by a pure property test: for **any** string the API accepts as a name, the stored
+  name equals `raw.strip()` and has no control characters. That test catches the bug
+  every time; the state machine finds it only sometimes (it searches a much bigger space).
+- Also pure properties: cursor `decode(encode(id)) == id`; any cursor string decodes to a
+  valid id or a 400, never a 500; the request hash ignores JSON key order.
+
+### 58. Profiles and speed
+- `ci` (default): 60 runs × up to 30 steps, ~15 s locally. `HYPOTHESIS_PROFILE=thorough`:
+  1,000 runs × up to 60 steps, for local soak runs.
+  Result (M2 laptop): green, ~38,000 API calls, every outcome reached, 6.5 min.
+- `deadline=None`: every step is real HTTP + SQL, so time per example depends on the
+  machine; a deadline would only make CI flaky. `print_blob=True` so a CI failure can be
+  replayed locally.
+- Through `TestClient`, not the live uvicorn server: this suite is about *logic over
+  sequences* (one request at a time); concurrency is Phase 7's job.
+
+### Gotchas hit in Phase 8
+- **The suite hung on the 2nd example.** The checking connection's last `SELECT` left a
+  read transaction open (psycopg isn't autocommit), which holds an ACCESS SHARE lock;
+  the next example's `TRUNCATE` needs ACCESS EXCLUSIVE and waited forever. Found with
+  `pg_stat_activity` (`idle in transaction` + a `Lock` wait). Fix: the machine's
+  `teardown()` rolls back, and `reset_db` sets `lock_timeout = 10s` so a repeat fails
+  loudly instead of hanging.
+- **`run_state_machine_as_test` wants a class**, not a factory function (mypy). A small
+  subclass inside the test binds the fixtures: `class M(LedgerMachine): __init__ → super().__init__(env)`.
+- **Function-scoped fixtures don't reset per example.** One pytest test = many Hypothesis
+  examples, so the DB reset happens in the machine's `__init__`, not in a fixture.
+- **A trailing `\x85` (NEL) is accepted, correctly.** It *is* Unicode whitespace, so both
+  strips remove it before the pattern check. Only control characters *inside* a name are
+  rejected; the unit test uses `"a\x85b"`.
+
+---
+
 ## Practice questions so far
 1. Why sync endpoints for a ledger? What would make you switch to async?
 2. What problem does SERIALIZABLE solve that `FOR UPDATE` doesn't?
@@ -720,3 +821,8 @@ practise for interviews. The formal versions are the ADRs in [adr/](adr/).
 33. Why run the test server with two worker processes?
 34. Your storm test passes. What exactly did it prove, and what did it not prove?
 35. Remove the advisory lock. Does the idempotency race test fail? Why or why not?
+36. What is a stateful property test, and why is the model kept so simple?
+37. Your property test passes. How do you know it would catch a bug? What did it miss at first, and why?
+38. Hypothesis found `name='0\x1f'`. What was wrong, and why was the fix in the API and not the test?
+39. Why does every Hypothesis example start from a TRUNCATEd database? What hung, and why?
+40. Why no `deadline` in the Hypothesis profile? What would happen in CI with one?

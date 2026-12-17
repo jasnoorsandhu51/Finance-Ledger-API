@@ -23,10 +23,16 @@ Currency = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Z]{3}$")]
 # Postgres TEXT and JSONB cannot store NUL (\u0000); reject it here, not with a DB error.
 _NO_NUL = r"^[^\x00]*$"
 
+# A name is a one-line label: no control characters (C0, DEL, C1), NUL included.
+# Besides being invisible ("Alice\x1f" looks like "Alice"), some of them (\x1c-\x1f)
+# are whitespace to Python's str.strip() but not to the Unicode White_Space set that
+# strip_whitespace uses, so the stored name depended on which one you asked.
+_NO_CONTROL = r"^[^\x00-\x1f\x7f-\x9f]*$"
+
 AccountName = Annotated[
     str,
     StringConstraints(
-        strict=True, strip_whitespace=True, min_length=1, max_length=200, pattern=_NO_NUL
+        strict=True, strip_whitespace=True, min_length=1, max_length=200, pattern=_NO_CONTROL
     ),
 ]
 

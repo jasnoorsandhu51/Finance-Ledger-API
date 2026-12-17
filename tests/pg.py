@@ -55,6 +55,27 @@ def alembic_config(url: str) -> Config:
     return cfg
 
 
+def reset_db(server: PgServer, seeded_accounts: Sequence[Mapping[str, Any]]) -> None:
+    """Empty every table, then restore the accounts the migrations seeded (same ids)."""
+    with psycopg.connect(server.conninfo("ledger_owner")) as conn:
+        # TRUNCATE waits for every open transaction that has read these tables. Fail
+        # loudly if a test left one open instead of hanging the whole suite.
+        conn.execute("SET lock_timeout = '10s'")
+        conn.execute("TRUNCATE accounts, transactions, entries, idempotency_keys RESTART IDENTITY")
+        for row in seeded_accounts:
+            conn.execute(
+                sql.SQL("INSERT INTO accounts ({}) OVERRIDING SYSTEM VALUE VALUES ({})").format(
+                    sql.SQL(", ").join(map(sql.Identifier, row)),
+                    sql.SQL(", ").join(map(sql.Placeholder, row)),
+                ),
+                row,
+            )
+        # Restored rows kept their ids; new accounts are numbered after them.
+        conn.execute(
+            "SELECT setval(pg_get_serial_sequence('accounts', 'id'), max(id)) FROM accounts"
+        )
+
+
 def create_account(conn: Conn, *, currency: str = "USD", allow_overdraft: bool = False) -> int:
     row = conn.execute(
         "INSERT INTO accounts (name, currency, allow_overdraft) VALUES (%s, %s, %s) RETURNING id",

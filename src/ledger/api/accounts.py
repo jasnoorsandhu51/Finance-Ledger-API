@@ -1,11 +1,13 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Response, status
+from fastapi import APIRouter, Path, Query, Response, status
 
 from ledger.api.deps import DatabaseDep
 from ledger.errors import problem_responses
-from ledger.schemas import Account, AccountCreate, AccountId, Balance
+from ledger.pagination import decode_cursor, encode_cursor
+from ledger.schemas import Account, AccountCreate, AccountId, Balance, EntryPage
 from ledger.services import accounts as service
+from ledger.services.entries import list_entries as fetch_entries
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
 
@@ -37,4 +39,22 @@ def get_balance(account_id: AccountIdPath, db: DatabaseDep) -> Balance:
         account = service.get_account(conn, account_id)
     return Balance(
         account_id=account.id, currency=account.currency, balance_cents=account.balance_cents
+    )
+
+
+@router.get("/{account_id}/entries", responses=problem_responses(400, 404, 422))
+def list_entries(
+    account_id: AccountIdPath,
+    db: DatabaseDep,
+    limit: Annotated[int, Query(ge=1, le=100, description="Page size.")] = 50,
+    cursor: Annotated[
+        str | None, Query(description="`next_cursor` from the previous page; omit for the first.")
+    ] = None,
+) -> EntryPage:
+    """The account's entries, newest first, with the balance after each one."""
+    before_id = None if cursor is None else decode_cursor(cursor)
+    with db.transaction() as conn:
+        items, next_before = fetch_entries(conn, account_id, limit, before_id)
+    return EntryPage(
+        items=items, next_cursor=None if next_before is None else encode_cursor(next_before)
     )

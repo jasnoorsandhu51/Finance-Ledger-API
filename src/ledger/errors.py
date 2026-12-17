@@ -112,6 +112,15 @@ class InsufficientFundsError(ProblemError):
         super().__init__(f"Account {account_id} does not have enough funds for this transfer.")
 
 
+class InvalidCursorError(ProblemError):
+    status = 400
+    slug = "invalid-cursor"
+    title = "Invalid pagination cursor"
+
+    def __init__(self) -> None:
+        super().__init__("`cursor` must be a `next_cursor` value returned by this endpoint.")
+
+
 class IdempotencyKeyRequiredError(ProblemError):
     status = 400
     slug = "idempotency-key-required"

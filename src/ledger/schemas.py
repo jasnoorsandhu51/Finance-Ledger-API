@@ -90,3 +90,20 @@ class Transaction(BaseModel):
     description: str | None
     created_at: datetime
     entries: list[Entry]
+
+
+class AccountEntry(BaseModel):
+    """One entry in an account's history."""
+
+    id: int
+    transaction_id: UUID
+    amount_cents: int
+    # The account's balance right after this entry was applied.
+    balance_after_cents: int
+    created_at: datetime
+
+
+class EntryPage(BaseModel):
+    items: list[AccountEntry]
+    # Pass as `cursor` to get the next (older) page; null on the last page.
+    next_cursor: str | None

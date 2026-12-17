@@ -1,5 +1,6 @@
 """Helpers for tests that drive the API over HTTP."""
 
+import uuid
 from typing import Any
 
 import httpx2 as httpx
@@ -27,10 +28,18 @@ def create_account(client: TestClient, **body: Any) -> dict[str, Any]:
     return data
 
 
-def transfer(client: TestClient, src: int, dst: int, amount: int, **extra: Any) -> httpx.Response:
+def key_header(key: str | None = None) -> dict[str, str]:
+    return {"Idempotency-Key": str(uuid.uuid4()) if key is None else key}
+
+
+def transfer(
+    client: TestClient, src: int, dst: int, amount: int, *, key: str | None = None, **extra: Any
+) -> httpx.Response:
+    """POST /transfers with the given Idempotency-Key, or a fresh one."""
     return client.post(
         "/transfers",
         json={"from_account_id": src, "to_account_id": dst, "amount_cents": amount, **extra},
+        headers=key_header(key),
     )
 
 

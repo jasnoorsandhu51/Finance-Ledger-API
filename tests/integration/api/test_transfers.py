@@ -18,34 +18,10 @@ from tests.http import (
     balance,
     create_account,
     fund,
+    key_header,
     transfer,
 )
-from tests.pg import Conn
-
-Snapshot = dict[str, Any]
-
-
-def snapshot(conn: Conn) -> Snapshot:
-    """Everything a transfer could write. Equal snapshots = the database is unchanged."""
-    conn.rollback()  # end any earlier read transaction so we see the latest commits
-
-    def scalar(query: str) -> Any:
-        row = conn.execute(query).fetchone()
-        assert row is not None
-        return row[0]
-
-    return {
-        "transactions": scalar("SELECT count(*) FROM transactions"),
-        "entries": scalar("SELECT count(*) FROM entries"),
-        "balances": dict(conn.execute("SELECT id, balance_cents FROM accounts").fetchall()),
-    }
-
-
-def ledger_total(conn: Conn) -> int:
-    conn.rollback()
-    row = conn.execute("SELECT COALESCE(SUM(balance_cents), 0) FROM accounts").fetchone()
-    assert row is not None
-    return int(row[0])
+from tests.pg import Conn, ledger_total, snapshot
 
 
 @pytest.fixture
@@ -222,7 +198,11 @@ def test_invalid_transfer_body_is_422_and_changes_nothing(
     valid = {"from_account_id": alice, "to_account_id": bob, "amount_cents": 100}
     before = snapshot(owner_conn)
 
-    assert_problem(client.post("/transfers", json={**valid, **body}), 422, "validation-error")
+    assert_problem(
+        client.post("/transfers", json={**valid, **body}, headers=key_header()),
+        422,
+        "validation-error",
+    )
 
     assert snapshot(owner_conn) == before
 
@@ -231,7 +211,9 @@ def test_invalid_transfer_body_is_422_and_changes_nothing(
 def test_required_fields(client: TestClient, alice: int, bob: int, missing: str) -> None:
     body = {"from_account_id": alice, "to_account_id": bob, "amount_cents": 100}
     del body[missing]
-    problem = assert_problem(client.post("/transfers", json=body), 422, "validation-error")
+    problem = assert_problem(
+        client.post("/transfers", json=body, headers=key_header()), 422, "validation-error"
+    )
     assert problem["errors"][0]["loc"] == ["body", missing]
 
 

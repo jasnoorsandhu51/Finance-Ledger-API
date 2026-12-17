@@ -92,6 +92,12 @@ class Transaction(BaseModel):
     entries: list[Entry]
 
 
+class ReversalCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    description: Description | None = None
+
+
 class AccountEntry(BaseModel):
     """One entry in an account's history."""
 

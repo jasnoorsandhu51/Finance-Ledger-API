@@ -50,6 +50,7 @@ def test_account_create_strips_name_and_defaults_overdraft() -> None:
         {"name": "   ", "currency": "USD"},
         {"name": "x" * 201, "currency": "USD"},
         {"name": 42, "currency": "USD"},
+        {"name": "a\x00b", "currency": "USD"},  # Postgres TEXT cannot store NUL
         {"name": "a", "currency": "usd"},
         {"name": "a", "currency": "US"},
         {"name": "a", "currency": "USDT"},
@@ -89,6 +90,7 @@ def test_transfer_create_accepts_a_valid_body() -> None:
         {"amount_cents": False},
         {"description": 7},
         {"description": "x" * 501},
+        {"description": "nul\x00inside"},
         {"idempotency_key": "abc"},
     ],
 )

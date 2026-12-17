@@ -119,11 +119,41 @@ LEDGER_STORM_N=10000 LEDGER_STORM_CONCURRENCY=100 uv run pytest tests/concurrenc
 LEDGER_STORM_SEED=<seed> uv run pytest tests/concurrency/test_storm.py   # replay a failure
 ```
 
+## Property-based tests
+
+`tests/property` uses [Hypothesis](https://hypothesis.readthedocs.io/) to generate random
+*sequences* of API calls: create accounts, fund them, transfer (including exactly the
+balance and one cent more), retry a request, reuse a key with a different body, reverse
+a transaction, and send requests that name unknown accounts or transactions. Every
+response is checked against a small in-memory model of the ledger. After every step:
+
+- every balance, and the number of transactions, entries and idempotency keys, match the model;
+- every cached balance equals the sum of its entries, every transaction sums to 0, and
+  the ledger sums to 0;
+- no account that may not overdraw is negative;
+- a retried request gets a byte-identical replay, and a failed request leaves no key behind.
+
+On a failure Hypothesis shrinks the run to the shortest failing sequence. It found one
+real bug: an account name with a control character (`"0\x1f"`) was accepted and stored
+as-is, invisible next to `"0"`, because Python and Pydantic disagree on whether
+`\x1f` is whitespace. Names now reject control characters. To check that the suite
+catches bugs, eight bugs were injected into the app one at a time (an off-by-one in the
+funds check, replays that ignore the body, an unsorted canonical JSON, and others). All
+eight are caught.
+
+```bash
+uv run pytest tests/property -s                         # prints how often each outcome was hit
+HYPOTHESIS_PROFILE=thorough uv run pytest tests/property   # 1,000 runs instead of 60
+```
+
+The `thorough` profile passed on an Apple M2 laptop: 1,000 runs, about 38,000 API calls,
+every outcome reached, in 6.5 minutes.
+
 ## Development
 
 ```bash
 uv run pytest                                      # tests (Docker needed: real Postgres)
-uv run pytest -m "not slow"                        # skip the concurrency suite
+uv run pytest -m "not slow"                        # skip the concurrency and property suites
 uv run ruff check . && uv run ruff format --check .
 uv run mypy                                        # strict
 uv run pre-commit install                          # run the above on every commit

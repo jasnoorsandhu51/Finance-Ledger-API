@@ -71,6 +71,7 @@ markers = [
 [dependency-groups]
 dev = [
     "httpx2>=2.18.1",
+    "hypothesis>=6.177.0",
     "mypy>=2.5.0",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",

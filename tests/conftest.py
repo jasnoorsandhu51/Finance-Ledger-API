@@ -6,7 +6,6 @@ import psycopg
 import pytest
 from alembic import command
 from fastapi.testclient import TestClient
-from psycopg import sql
 from psycopg.rows import dict_row
 from pydantic import SecretStr
 from testcontainers.community.postgres import PostgresContainer
@@ -14,7 +13,7 @@ from testcontainers.community.postgres import PostgresContainer
 from ledger.config import Settings
 from ledger.db import Database
 from ledger.main import create_app
-from tests.pg import DBNAME, ROOT, Conn, PgServer, alembic_config
+from tests.pg import DBNAME, ROOT, Conn, PgServer, alembic_config, reset_db
 
 
 @pytest.fixture
@@ -87,20 +86,7 @@ def clean_db(pg_server: PgServer, seeded_accounts: list[dict[str, Any]]) -> PgSe
     commits that other connections can see. TRUNCATE does not fire the append-only
     UPDATE/DELETE triggers, and only the owner role is allowed to run it.
     """
-    with psycopg.connect(pg_server.conninfo("ledger_owner")) as conn:
-        conn.execute("TRUNCATE accounts, transactions, entries, idempotency_keys RESTART IDENTITY")
-        for row in seeded_accounts:
-            conn.execute(
-                sql.SQL("INSERT INTO accounts ({}) OVERRIDING SYSTEM VALUE VALUES ({})").format(
-                    sql.SQL(", ").join(map(sql.Identifier, row)),
-                    sql.SQL(", ").join(map(sql.Placeholder, row)),
-                ),
-                row,
-            )
-        # Restored rows kept their ids; new accounts are numbered after them.
-        conn.execute(
-            "SELECT setval(pg_get_serial_sequence('accounts', 'id'), max(id)) FROM accounts"
-        )
+    reset_db(pg_server, seeded_accounts)
     return pg_server
 
 

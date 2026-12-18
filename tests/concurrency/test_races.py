@@ -3,11 +3,13 @@
 import httpx2 as httpx
 import pytest
 
+from ledger.db import Database
 from ledger.errors import PROBLEM_TYPE_BASE
+from ledger.services import reconciliation
 from tests.concurrency.conftest import LiveServer
 from tests.concurrency.load import Call, fire
 from tests.http import create_account, fund, transfer
-from tests.pg import Conn, count, reconcile
+from tests.pg import Conn, count
 
 pytestmark = pytest.mark.slow
 
@@ -24,7 +26,7 @@ def pair(live_server: LiveServer) -> tuple[int, int]:
 
 
 def test_one_key_sent_20_times_at_once_moves_money_once(
-    live_server: LiveServer, owner_conn: Conn, pair: tuple[int, int]
+    live_server: LiveServer, owner_conn: Conn, db: Database, pair: tuple[int, int]
 ) -> None:
     alice, bob = pair
     before = count(owner_conn, "transactions")
@@ -50,11 +52,11 @@ def test_one_key_sent_20_times_at_once_moves_money_once(
     owner_conn.rollback()
     keys = owner_conn.execute("SELECT count(*) FROM idempotency_keys WHERE key = 'same-key'")
     assert keys.fetchone() == (1,)
-    assert reconcile(owner_conn).ok
+    assert reconciliation.run(db).ok
 
 
 def test_20_reversals_of_one_transfer_with_different_keys(
-    live_server: LiveServer, owner_conn: Conn, pair: tuple[int, int]
+    live_server: LiveServer, owner_conn: Conn, db: Database, pair: tuple[int, int]
 ) -> None:
     """Different keys, so idempotency doesn't help: the account locks and the
     already-reversed check (with UNIQUE (reverses_id) behind it) must."""
@@ -80,4 +82,4 @@ def test_20_reversals_of_one_transfer_with_different_keys(
         "SELECT count(*) FROM transactions WHERE reverses_id = %s", (tx["id"],)
     ).fetchone()
     assert row == (1,)
-    assert reconcile(owner_conn).ok
+    assert reconciliation.run(db).ok

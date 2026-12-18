@@ -29,9 +29,11 @@ from hypothesis.stateful import (
     run_state_machine_as_test,
 )
 
+from ledger.db import Database
+from ledger.services import reconciliation
 from ledger.services.idempotency import REPLAYED_HEADER
 from tests.http import SYSTEM_ACCOUNT_ID, assert_problem
-from tests.pg import Conn, PgServer, reconcile, reset_db, snapshot
+from tests.pg import Conn, PgServer, reset_db, snapshot
 from tests.property import strategies as s
 from tests.property.model import Account, Ledger, Request
 
@@ -44,6 +46,7 @@ class Env:
 
     client: TestClient
     conn: Conn  # ledger_owner: sees everything, used only to read
+    db: Database  # for `ledger reconcile`'s checks (ledger_app, read-only snapshot)
     reset: Callable[[], None]
     seeded: Sequence[Mapping[str, Any]]
     # Responses seen, over every example: shows the runs reach every outcome (-s).
@@ -193,8 +196,8 @@ class LedgerMachine(RuleBasedStateMachine):
     def ledger_reconciles(self) -> None:
         # Every cached balance = SUM(its entries), every transaction sums to 0, and the
         # whole ledger sums to 0. Checked from entries alone, independent of the model.
-        rec = reconcile(self.env.conn)
-        assert rec.ok, rec
+        report = reconciliation.run(self.env.db)
+        assert report.ok, report
 
     def teardown(self) -> None:
         # End the checking connection's read transaction: it holds a lock that the
@@ -265,12 +268,14 @@ def _reversal(key: str, tx_id: str, description: str | None) -> Request:
 def test_ledger_behaves_like_its_model(
     client: TestClient,
     owner_conn: Conn,
+    db: Database,
     pg_server: PgServer,
     seeded_accounts: list[dict[str, Any]],
 ) -> None:
     env = Env(
         client=client,
         conn=owner_conn,
+        db=db,
         reset=lambda: reset_db(pg_server, seeded_accounts),
         seeded=seeded_accounts,
     )

@@ -92,3 +92,15 @@ shortly: once it finishes, the retry gets its saved response.
 
 **422.** The key was already used for a request with a different body (or a
 different endpoint). Nothing was written. Use a new key for a new request.
+
+## lock-timeout
+
+**503**, with `Retry-After: 1`. An account the request needs was locked by other
+requests for longer than the server's lock timeout (5 s by default). Nothing was
+written and the `Idempotency-Key` was not used up, so retry the same request with
+the same key.
+
+## database-unavailable
+
+**503**, from `GET /readyz` only. The server is running but cannot reach its database,
+so it should not receive traffic until the check passes again.

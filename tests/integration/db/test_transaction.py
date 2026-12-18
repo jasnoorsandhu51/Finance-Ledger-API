@@ -1,11 +1,14 @@
-"""Database.transaction(): what the API wraps every unit of work in."""
+"""Database.transaction(): what the API wraps every unit of work in.
+Database.snapshot(): the consistent read-only view reconciliation runs in."""
 
 import pytest
 from sqlalchemy import Connection, func, select, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import InternalError, OperationalError
 
 from ledger.db import Database
+from ledger.errors import LockTimeoutError
 from ledger.tables import accounts
+from tests.pg import Conn, create_account
 
 
 def _setting(conn: Connection, name: str) -> str:
@@ -57,3 +60,44 @@ def test_statement_timeout_cancels_slow_queries(db: Database) -> None:
     fast = Database(db.engine, lock_timeout_ms=5_000, statement_timeout_ms=50)
     with pytest.raises(OperationalError, match="statement timeout"), fast.transaction() as conn:
         conn.execute(text("SELECT pg_sleep(1)"))
+
+
+def test_a_lock_wait_past_lock_timeout_becomes_lock_timeout_error(
+    db: Database, app_conn: Conn
+) -> None:
+    account_id = create_account(app_conn)
+    app_conn.commit()
+    app_conn.execute("SELECT 1 FROM accounts WHERE id = %s FOR UPDATE", (account_id,))  # held
+
+    impatient = Database(db.engine, lock_timeout_ms=50, statement_timeout_ms=5_000)
+    with pytest.raises(LockTimeoutError), impatient.transaction() as conn:
+        conn.execute(select(accounts.c.id).where(accounts.c.id == account_id).with_for_update())
+
+
+# ---------------------------------------------------------------- snapshot
+
+
+def test_snapshot_is_a_read_only_repeatable_read_transaction(db: Database) -> None:
+    with db.snapshot() as conn:
+        assert _setting(conn, "transaction_isolation") == "repeatable read"
+        assert _setting(conn, "transaction_read_only") == "on"
+        assert _setting(conn, "statement_timeout") == "0"
+        with pytest.raises(InternalError, match="read-only transaction"):
+            conn.execute(accounts.insert().values(name="a", currency="USD", allow_overdraft=False))
+
+    # The isolation level is per checkout: the pooled connection is back to the default.
+    with db.transaction() as conn:
+        assert _setting(conn, "transaction_isolation") == "read committed"
+
+
+def test_snapshot_does_not_see_commits_made_after_its_first_query(
+    db: Database, app_conn: Conn
+) -> None:
+    """Why reconciliation uses it: two queries in one snapshot see the same data."""
+    with db.snapshot() as conn:
+        before = conn.execute(select(func.count()).select_from(accounts)).scalar_one()
+        create_account(app_conn)
+        app_conn.commit()  # committed, and READ COMMITTED would now see it
+        again = conn.execute(select(func.count()).select_from(accounts)).scalar_one()
+    assert again == before
+    assert _account_count(db) == before + 1

@@ -1,0 +1,33 @@
+# Fly.io app config. Setup steps: docs/deploy.md. Deployed by CI on merge to main.
+# `app` is set with --app (repository variable FLY_APP), so this file names no app.
+primary_region = "iad"
+
+[deploy]
+  # Runs in a temporary machine before new app machines start; a failure aborts the deploy.
+  # Uses LEDGER_OWNER_DATABASE_URL (the owner role); the API itself reads only LEDGER_DATABASE_URL.
+  release_command = "alembic upgrade head"
+  strategy = "rolling"
+
+[env]
+  LEDGER_LOG_LEVEL = "INFO"
+  WEB_CONCURRENCY = "1"  # one uvicorn worker fits a 256 MB machine
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  # A demo: machines stop when idle and start on the next request.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  # Readiness: a machine gets traffic only once it can reach the database.
+  [[http_service.checks]]
+    method = "GET"
+    path = "/readyz"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

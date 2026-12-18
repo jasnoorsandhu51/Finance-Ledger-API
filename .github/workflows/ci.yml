@@ -7,7 +7,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded PR runs are cancelled; runs on main are not, so a deploy is never cut off.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -36,4 +37,56 @@ jobs:
         run: uv run mypy
 
       - name: Test
-        run: uv run pytest
+        # Fails below the coverage floor in pyproject.toml ([tool.coverage.report]).
+        run: uv run pytest --cov --cov-report=term
+
+      - name: Coverage summary
+        if: ${{ !cancelled() }}
+        run: uv run coverage report --format=markdown --fail-under=0 >> "$GITHUB_STEP_SUMMARY"
+
+  # The shipped artifact: build the image, run the whole stack as `docker compose up`
+  # does, and smoke-test it over HTTP.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Start the stack
+        run: docker compose up --build --detach --wait
+
+      - name: Smoke test
+        run: python3 scripts/smoke.py http://127.0.0.1:8000
+
+      - name: Reconcile
+        run: docker compose run --rm --no-deps api ledger reconcile
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs
+
+  # Deploys main to Fly.io once both jobs pass. Skipped until the repository variable
+  # FLY_APP and the secret FLY_API_TOKEN are set (see docs/deploy.md).
+  deploy:
+    needs: [check, image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FLY_APP != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    environment:
+      name: production
+      url: https://${{ vars.FLY_APP }}.fly.dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: superfly/flyctl-actions/setup-flyctl@fc53c09e1bc3be6f54706524e3b82c4f462f77be # 1.5
+
+      - name: Deploy (migrations run first, as the release command)
+        run: flyctl deploy --remote-only --app "${{ vars.FLY_APP }}"
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+
+      - name: Smoke test
+        run: python3 scripts/smoke.py "https://${{ vars.FLY_APP }}.fly.dev"

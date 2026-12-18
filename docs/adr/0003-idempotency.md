@@ -12,7 +12,7 @@ same moment (a retry racing the original).
 
 ## Decision
 
-- `POST /transfers` (and later reversals) **requires** an `Idempotency-Key` header:
+- `POST /transfers` and `POST /transactions/{id}/reversals` **require** an `Idempotency-Key` header:
   1 to 255 visible ASCII characters (400 if missing or invalid). Keys are global
   (there is no auth yet; with auth they would be scoped per client).
 - The request is identified by `sha256(method, path, canonical JSON of the validated

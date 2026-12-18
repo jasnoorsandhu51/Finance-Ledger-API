@@ -1,3 +1,11 @@
+# `docker compose up` runs the whole stack: Postgres, migrations, then the API on :8000.
+# `docker compose up -d db` starts only Postgres, for running the app and tests from source.
+# Passwords default to the dev values in .env.example, so no .env is needed to try it.
+
+x-app: &app
+  build: .
+  image: ledger-api:local
+
 services:
   db:
     image: postgres:16-alpine
@@ -20,6 +28,51 @@ services:
       timeout: 3s
       retries: 15
       start_period: 5s
+
+  # One-shot: applies migrations as the owner role, then exits.
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      LEDGER_OWNER_DATABASE_URL: postgresql+psycopg://ledger_owner:${LEDGER_OWNER_PASSWORD:-ledger_owner_dev}@db:5432/${POSTGRES_DB:-ledger}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # The API connects as ledger_app; it never sees the owner's credentials.
+  api:
+    <<: *app
+    environment:
+      LEDGER_DATABASE_URL: postgresql+psycopg://ledger_app:${LEDGER_APP_PASSWORD:-ledger_app_dev}@db:5432/${POSTGRES_DB:-ledger}
+      LEDGER_LOG_LEVEL: ${LEDGER_LOG_LEVEL:-INFO}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/readyz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # Load benchmark (not started by `up`): docker compose --profile bench run --rm k6
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: ["bench"]
+    command: ["run", "/bench/transfers.js"]
+    environment:
+      BASE_URL: http://api:8000
+      ACCOUNTS: ${BENCH_ACCOUNTS:-100}
+      VUS: ${BENCH_VUS:-50}
+      DURATION: ${BENCH_DURATION:-60s}
+    volumes:
+      - ./bench:/bench:ro
+    depends_on:
+      api:
+        condition: service_healthy
 
 volumes:
   pgdata:

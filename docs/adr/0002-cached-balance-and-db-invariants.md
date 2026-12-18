@@ -20,8 +20,8 @@ code paths nobody has written yet.
   entry. A transaction's entries must sum to zero.
 - **`accounts.balance_cents` is a cached projection**, updated in the same database
   transaction as the entries it summarizes, while the account row is locked. Reads and
-  the overdraft check use it. `ledger reconcile` (Phase 9) recomputes every balance
-  from entries and fails loudly on any difference.
+  the overdraft check use it. `ledger reconcile` recomputes every balance from the
+  entries in one read-only snapshot and exits 1, naming the account, on any difference.
 - **Invariants are enforced in Postgres as well as in code**, each by the cheapest
   mechanism that can enforce it:
   - `CHECK (allow_overdraft OR balance_cents >= 0)`: no illegal overdraft.

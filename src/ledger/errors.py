@@ -59,6 +59,7 @@ class ProblemError(Exception):
     status: ClassVar[int]
     slug: ClassVar[str]
     title: ClassVar[str]
+    headers: ClassVar[Mapping[str, str]] = {}
 
     def __init__(self, detail: str) -> None:
         super().__init__(detail)
@@ -180,6 +181,26 @@ class IdempotencyKeyReusedError(ProblemError):
         )
 
 
+class LockTimeoutError(ProblemError):
+    status = 503
+    slug = "lock-timeout"
+    title = "Resource busy"
+    # Lock waits are short-lived contention; a client can try again almost at once.
+    headers: ClassVar[Mapping[str, str]] = {"Retry-After": "1"}
+
+    def __init__(self) -> None:
+        super().__init__("An account involved is busy with another request. Retry shortly.")
+
+
+class DatabaseUnavailableError(ProblemError):
+    status = 503
+    slug = "database-unavailable"
+    title = "Database unavailable"
+
+    def __init__(self) -> None:
+        super().__init__("The database is not reachable.")
+
+
 # ---------------------------------------------------------------- responses
 
 
@@ -247,7 +268,8 @@ async def _handle_problem_error(request: Request, exc: Exception) -> JSONRespons
             status=exc.status,
             detail=exc.detail,
             instance=request.url.path,
-        )
+        ),
+        headers=exc.headers,
     )
 
 

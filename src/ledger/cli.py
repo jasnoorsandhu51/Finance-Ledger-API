@@ -10,6 +10,7 @@ from sqlalchemy import delete, func
 
 from ledger.config import Settings
 from ledger.db import Database
+from ledger.services import reconciliation
 from ledger.tables import idempotency_keys
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
@@ -48,3 +49,17 @@ def purge_idempotency_keys(
     finally:
         db.engine.dispose()
     typer.echo(json.dumps({"deleted": deleted, "older_than": older_than}))
+
+
+@app.command()
+def reconcile() -> None:
+    """Check every cached balance against SUM(entries), every transaction sums to 0 and
+    the ledger total is 0. Prints a JSON report; exits 1 if anything disagrees."""
+    db = Database.from_settings(Settings())
+    try:
+        report = reconciliation.run(db)
+    finally:
+        db.engine.dispose()
+    typer.echo(report.model_dump_json(indent=2))
+    if not report.ok:
+        raise typer.Exit(code=1)

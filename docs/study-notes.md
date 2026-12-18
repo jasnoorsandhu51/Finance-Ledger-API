@@ -785,6 +785,118 @@ Each bug injected into app code on its own, suite rerun:
 
 ---
 
+## Phase 9: Reconciliation & observability
+
+### 59. `ledger reconcile`: proving the cache is right
+- **What:** `services/reconciliation.py` recomputes everything from `entries` and compares:
+  each `balance_cents` = `SUM(entries)` for that account; each transaction's entries sum
+  to 0 and there are at least 2; `SUM(balance_cents)` over all accounts = 0. Prints a JSON
+  report (the account and `diff_cents`, or the transaction and its sum); exit 1 on any mismatch.
+- **Why:** the cached balance (ADR 0002) is only safe if something can *prove* it matches.
+  The DB triggers stop bad writes through the normal path; reconcile catches everything
+  else: a manual `UPDATE` by an operator, a bug in a future migration, a restore gone wrong.
+- **Exit code** so it can gate a deploy or page someone from cron; **JSON** so a machine can read it.
+- **No `::bigint` cast on the sums:** SUM(bigint) is NUMERIC → `Decimal` → `int()` is exact.
+  A corrupted ledger should be *reported*, not crash with an overflow.
+- **Rejected:** checking in the API on every read (slow, and it's the same code checking
+  itself); a materialized view (still a cache, same question).
+- **Interview:** "The balance is a cache; the entries are the truth. `ledger reconcile`
+  recomputes every balance from the entries in one snapshot and exits 1 naming the
+  account and the difference. The storm test ends by running it."
+
+### 60. One `REPEATABLE READ READ ONLY` snapshot
+- **What:** `Database.snapshot()`: REPEATABLE READ, `SET TRANSACTION READ ONLY`, no
+  statement timeout. All the checks run inside it.
+- **Why:** under READ COMMITTED each *statement* gets a fresh snapshot. A transfer that
+  commits between "sum the entries" and "read the balances" would show up as a false
+  mismatch. REPEATABLE READ gives the whole *transaction* one snapshot, so every check sees
+  the same ledger. MVCC means it takes no row locks: transfers keep going.
+- **Why not SERIALIZABLE:** we only read, so there is no write skew to prevent; a read-only
+  REPEATABLE READ is already consistent. (SERIALIZABLE READ ONLY DEFERRABLE would also work,
+  but it can wait to start; not needed.)
+- **READ ONLY:** a mistake in the reconciler can't write. The test asserts an INSERT fails.
+- **No statement timeout:** a full scan of `entries` may take a while, and the API's 10 s
+  would kill it. It blocks no one. Cost: a very long snapshot holds back VACUUM (the xmin
+  horizon), so on a huge ledger you'd run it on a replica.
+- **Test:** inside a snapshot, count accounts; commit a new account from another connection;
+  count again: same number.
+- **Interview:** "Reconcile does several queries, so it needs one snapshot for all of them:
+  REPEATABLE READ, read-only. Under READ COMMITTED a transfer committing between two
+  queries would look like a mismatch."
+
+### 61. Test that it catches corruption, not just that it passes
+- Corrupt a balance **as the owner role** (the app role can't): report names exactly that
+  account, `diff_cents = 100`, ledger total 100, exit 1.
+- An unbalanced transaction can't normally exist: the deferred trigger stops it at
+  COMMIT. The test runs `ALTER TABLE entries DISABLE TRIGGER entries_balanced` *inside*
+  its transaction (only the table owner can), inserts −90/+100, re-enables, and commits.
+  DDL is transactional in Postgres, so the trigger is never off for anyone else.
+- **Gotcha:** disable the trigger *before* inserting the entries. Postgres refuses to
+  ALTER a table that has pending deferred trigger events.
+- The test-only SQL `tests/pg.py::reconcile()` is gone: races, deadlocks and the property
+  machine call the real service, and the storm test runs the installed `ledger reconcile`
+  command as a subprocess (in an empty directory, so no `.env` leaks in).
+
+### 62. Lock timeout → 503 + `Retry-After`
+- **What:** `Database.transaction()` turns an `OperationalError` whose cause is
+  `psycopg.errors.LockNotAvailable` (SQLSTATE 55P03, raised by `lock_timeout`) into
+  `LockTimeoutError`: 503 problem+json, `type …#lock-timeout`, `Retry-After: 1`.
+- **Why 503 and not 500:** nothing is broken; an account is busy (a hot account, or a
+  stuck transaction holding its lock). 503 + Retry-After tells the client "try the same
+  thing again shortly". Before this, it was a 500 with a traceback.
+- **Why it is safe to retry:** the whole transaction rolled back, *including* the
+  idempotency key row, so the retry with the same key runs fresh. The test proves it:
+  503, database unchanged, release the lock, same key → 201.
+- **Why in `db.transaction()`:** every endpoint gets it at once, and the services don't
+  need to know about Postgres error codes.
+- **Not mapped:** `statement_timeout` (57014, `QueryCanceled`) stays a 500. A slow
+  statement is a bug or an overload to look at, not routine contention.
+- **ProblemError.headers:** a class-level mapping the handler passes through, so a
+  domain error can set response headers.
+- **Interview:** "A lock wait past `lock_timeout` is contention, not a failure: the
+  transaction rolled back with its idempotency key, so I return 503 with Retry-After and
+  the client retries with the same key."
+
+### 63. `/healthz` vs `/readyz`
+- `/healthz` = **liveness**: the process answers; no DB. If it fails, restart the process.
+- `/readyz` = **readiness**: `SELECT 1` through the normal pool. If the DB is down,
+  503 `database-unavailable` and the load balancer stops sending traffic. Restarting the
+  app would not fix the DB, which is why liveness must *not* check it (otherwise a DB
+  outage turns into every app instance restarting over and over).
+- **`connect_timeout=5`** on the engine: without it, connecting to an unreachable host
+  waits for the OS TCP timeout (minutes), and the probe hangs instead of failing.
+- Logs `readyz.database_unavailable` at **warning** with the driver's message (host,
+  port, reason) and no traceback, since probes run every few seconds. The client gets no
+  connection details.
+
+### 64. Logs you can follow
+- Already there from Phase 1: `request.completed` with method, path, status,
+  `duration_ms`, `request_id`; ERROR level for any 5xx (so a lock timeout shows up in the
+  storm test's error check).
+- New: every `<event>.committed|replayed|rejected` has `idempotency` =
+  `new` | `replayed` | `conflict` (409, in flight) | `mismatch` (422, key reused). A
+  rejected request whose key was new (e.g. insufficient funds) is `new`: the key was
+  not seen before, and it is still free.
+- **Why a field and not only the event name:** you can count outcomes with one query
+  (`jq 'select(.idempotency=="conflict")'`); a spike in `conflict` means clients retry
+  too aggressively.
+- **Test:** a transfer with `X-Request-ID: trace-t1` gives exactly two app lines,
+  `transfer.committed` and `request.completed`, both with `trace-t1`. This proves the
+  contextvar bound in the async middleware reaches the sync endpoint's threadpool
+  thread (anyio copies the context into the worker thread).
+
+### Gotchas in Phase 9
+- **`computed_field` + `@property`** needs `# type: ignore[prop-decorator]` under mypy
+  strict (a known Pydantic/mypy wrinkle). It puts `ok` last in the JSON output.
+- **`SET TRANSACTION READ ONLY` must be the first statement** of the transaction, before
+  the `set_config` for timeouts.
+- **RUF012 on `headers = {...}`** in a subclass: the `ClassVar` annotation on the base
+  isn't inherited by ruff's check. Annotate the override too.
+- **Docker wasn't running** → every DB test errors in fixture setup, not in the test.
+  Start Docker Desktop first.
+
+---
+
 ## Practice questions so far
 1. Why sync endpoints for a ledger? What would make you switch to async?
 2. What problem does SERIALIZABLE solve that `FOR UPDATE` doesn't?
@@ -826,3 +938,8 @@ Each bug injected into app code on its own, suite rerun:
 38. Hypothesis found `name='0\x1f'`. What was wrong, and why was the fix in the API and not the test?
 39. Why does every Hypothesis example start from a TRUNCATEd database? What hung, and why?
 40. Why no `deadline` in the Hypothesis profile? What would happen in CI with one?
+41. Your balance column is a cache. Walk through how `ledger reconcile` proves it's right, and what it does when it isn't.
+42. Why does reconcile need REPEATABLE READ? What false alarm would READ COMMITTED give?
+43. A transfer hits `lock_timeout`. What does the client see, and why is retrying with the same key safe?
+44. Why must `/healthz` not check the database, while `/readyz` must?
+45. How would you follow one failed transfer through the logs?

@@ -34,7 +34,11 @@ Interactive API docs: <http://localhost:8000/docs>.
 | `GET /accounts/{id}/entries?limit=&cursor=` | 200 `{items, next_cursor}`, newest first, with `balance_after_cents` | 400 bad cursor · 404 · 422 |
 | `GET /transactions/{id}` | 200 (with its entries) | 404 · 422 |
 | `POST /transactions/{id}/reversals` (header `Idempotency-Key` required) | 201 + `Location` | 400 missing/invalid key · 404 · 409 already reversed / same key in flight · 422 would overdraw / reversal of a reversal / key reused |
-| `GET /healthz` | 200 | |
+| `GET /healthz` | 200 (process is up; no database check) | |
+| `GET /readyz` | 200 (database answers) | 503 `database-unavailable` |
+
+Any endpoint answers 503 `lock-timeout` with `Retry-After: 1` if an account it needs
+stays locked past the lock timeout; nothing was written, so the same request can be retried.
 
 ```bash
 curl -s -X POST localhost:8000/accounts \
@@ -119,6 +123,46 @@ LEDGER_STORM_N=10000 LEDGER_STORM_CONCURRENCY=100 uv run pytest tests/concurrenc
 LEDGER_STORM_SEED=<seed> uv run pytest tests/concurrency/test_storm.py   # replay a failure
 ```
 
+## Reconciliation
+
+`accounts.balance_cents` is a cache; the entries are the truth. `ledger reconcile`
+recomputes everything from the entries and prints a JSON report:
+
+```bash
+$ uv run ledger reconcile
+{
+  "checked": {
+    "accounts": 5,
+    "transactions": 3,
+    "entries": 6
+  },
+  "ledger_total_cents": 0,
+  "balance_mismatches": [],
+  "unbalanced_transactions": [],
+  "ok": true
+}
+```
+
+It checks that each cached balance equals the sum of that account's entries, that each
+transaction's entries sum to 0 (and that there are at least two), and that all balances
+together sum to 0. It exits 1 if any check fails and names the account (with the
+difference) or the transaction. All checks run in one read-only `REPEATABLE READ`
+snapshot, so it gives a consistent answer while transfers keep committing. The storm
+test ends by running this command; a test that corrupts one balance as the owner role
+checks that the report names exactly that account and the size of the difference.
+
+## Logs
+
+One JSON line per event. Each request logs `request.completed` (method, path, status,
+`duration_ms`); each transfer or reversal logs `transfer.committed`, `.replayed` or
+`.rejected`, with the reason and the idempotency outcome (`new`, `replayed`,
+`conflict` or `mismatch`). Every line carries the request's `request_id`, which is also
+returned in the `X-Request-ID` header, so one request can be followed from start to end:
+
+```bash
+uv run uvicorn ledger.main:create_app --factory | jq -c 'select(.request_id == "<id>")'
+```
+
 ## Property-based tests
 
 `tests/property` uses [Hypothesis](https://hypothesis.readthedocs.io/) to generate random
@@ -157,6 +201,7 @@ uv run pytest -m "not slow"                        # skip the concurrency and pr
 uv run ruff check . && uv run ruff format --check .
 uv run mypy                                        # strict
 uv run pre-commit install                          # run the above on every commit
+uv run ledger reconcile                                 # check balances against entries; exit 1 on mismatch
 uv run ledger purge-idempotency-keys --older-than 24h   # delete expired idempotency keys
 ```
 

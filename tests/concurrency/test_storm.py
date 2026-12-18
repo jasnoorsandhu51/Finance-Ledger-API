@@ -5,11 +5,15 @@ LEDGER_STORM_N (transfers), LEDGER_STORM_CONCURRENCY (clients in flight),
 LEDGER_STORM_SEED (to replay a failing run).
 """
 
+import json
 import os
 import random
 import statistics
+import subprocess
+import sysconfig
 import uuid
 from collections import Counter
+from pathlib import Path
 
 import httpx2 as httpx
 import pytest
@@ -18,7 +22,7 @@ from ledger.errors import PROBLEM_TYPE_BASE
 from tests.concurrency.conftest import LiveServer
 from tests.concurrency.load import Call, fire
 from tests.http import create_account, fund
-from tests.pg import Conn, count, reconcile
+from tests.pg import Conn, PgServer, count
 
 pytestmark = pytest.mark.slow
 
@@ -34,7 +38,9 @@ MAX_AMOUNT = 10_000  # large next to FUNDING, so insufficient funds really happe
 INSUFFICIENT_FUNDS = PROBLEM_TYPE_BASE + "insufficient-funds"
 
 
-def test_storm(live_server: LiveServer, owner_conn: Conn) -> None:
+def test_storm(
+    live_server: LiveServer, pg_server: PgServer, owner_conn: Conn, tmp_path: Path
+) -> None:
     ctx = f"seed={SEED} (rerun with LEDGER_STORM_SEED={SEED})"
     rng = random.Random(SEED)  # noqa: S311 - reproducible test data, not secrets
 
@@ -100,14 +106,20 @@ def test_storm(live_server: LiveServer, owner_conn: Conn) -> None:
     # 4. No account that may not overdraw is negative.
     assert all(after[a] >= 0 for a in ids if a not in overdraft), (after, ctx)
 
-    # 5. Cached balances agree with the entries, every transaction balances, ledger = 0.
-    assert reconcile(owner_conn).ok, (reconcile(owner_conn), ctx)
+    # 5. `ledger reconcile` agrees: cached balances = entries, every transaction
+    #    balances, ledger = 0.
+    result = _ledger_reconcile(pg_server, tmp_path)
+    assert result.returncode == 0, (result.stdout, result.stderr, ctx)
+    report = json.loads(result.stdout)
+    assert report["ok"], ctx
+    assert report["checked"]["entries"] == count(owner_conn, "entries"), ctx
 
     latencies = sorted(o.latency_ms for o in run.outcomes)
     q = statistics.quantiles(latencies, n=100)
     print(  # visible with -s; quoted in the README
         f"\nstorm: {N} transfers, {CONCURRENCY} concurrent clients, {ACCOUNTS} accounts: "
-        f"{len(succeeded)} committed, {len(rejected)} insufficient funds, 0 errors; "
+        f"{len(succeeded)} committed, {len(rejected)} insufficient funds, 0 errors, "
+        f"reconcile ok; "
         f"{run.elapsed_s:.2f} s ({N / run.elapsed_s:.0f} req/s); "
         f"latency p50 {q[49]:.0f} ms, p95 {q[94]:.0f} ms, p99 {q[98]:.0f} ms; {ctx}"
     )
@@ -119,3 +131,15 @@ def _balances(conn: Conn, ids: list[int]) -> dict[int, int]:
         "SELECT id, balance_cents FROM accounts WHERE id = ANY(%s)", (ids,)
     ).fetchall()
     return {int(a): int(b) for a, b in rows}
+
+
+def _ledger_reconcile(server: PgServer, workdir: Path) -> subprocess.CompletedProcess[str]:
+    """The installed `ledger reconcile` command, run as an operator would run it.
+
+    In an empty directory so a developer's .env cannot leak in.
+    """
+    ledger = Path(sysconfig.get_path("scripts")) / "ledger"
+    env = {**os.environ, "LEDGER_DATABASE_URL": server.sqlalchemy_url("ledger_app")}
+    return subprocess.run(  # noqa: S603 - our own console script, fixed arguments
+        [ledger, "reconcile"], cwd=workdir, env=env, capture_output=True, text=True, timeout=120
+    )

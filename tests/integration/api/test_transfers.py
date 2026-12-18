@@ -3,12 +3,14 @@
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from ledger.config import Settings
+from ledger.main import create_app
 from ledger.schemas import MAX_AMOUNT_CENTS, Account
 from ledger.services import locking, posting
 from ledger.services import transfers as transfers_service
@@ -316,3 +318,46 @@ def test_logs_rejections_with_their_reason(
     [event] = _events(caplog)
     assert event["event"] == "transfer.rejected"
     assert event["reason"] == "insufficient-funds"
+
+
+def test_one_request_id_ties_a_transfers_log_lines_together(
+    client: TestClient, alice: int, bob: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The endpoint runs in a threadpool thread; the id bound by the middleware gets there."""
+    client.post(
+        "/transfers",
+        json={"from_account_id": alice, "to_account_id": bob, "amount_cents": 2_500},
+        headers={**key_header(), "X-Request-ID": "trace-t1"},
+    )
+
+    formatter = logging.getLogger().handlers[0].formatter
+    assert formatter is not None
+    lines = [json.loads(formatter.format(r)) for r in caplog.records if r.name.startswith("ledger")]
+    assert [line["event"] for line in lines] == ["transfer.committed", "request.completed"]
+    assert {line["request_id"] for line in lines} == {"trace-t1"}
+
+
+# ---------------------------------------------------------------- lock timeout
+
+
+@pytest.fixture
+def impatient_client(settings: Settings) -> Iterator[TestClient]:
+    """The API with a 100 ms lock_timeout, so a blocked transfer gives up quickly."""
+    with TestClient(create_app(settings.model_copy(update={"db_lock_timeout_ms": 100}))) as c:
+        yield c
+
+
+def test_lock_timeout_is_503_with_retry_after_and_changes_nothing(
+    impatient_client: TestClient, owner_conn: Conn, alice: int, bob: int
+) -> None:
+    before = snapshot(owner_conn)
+    # Another transaction holds bob's row lock and does not let go.
+    owner_conn.execute("SELECT 1 FROM accounts WHERE id = %s FOR UPDATE", (bob,))
+
+    resp = transfer(impatient_client, alice, bob, 2_500, key="k1")
+
+    assert_problem(resp, 503, "lock-timeout")
+    assert resp.headers["Retry-After"] == "1"
+    assert snapshot(owner_conn) == before  # also ends the transaction holding the lock
+    # Rolled back with everything else, so the key was not used up: the retry goes through.
+    assert transfer(impatient_client, alice, bob, 2_500, key="k1").status_code == 201

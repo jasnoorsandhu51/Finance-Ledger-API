@@ -8,10 +8,12 @@ import psycopg
 import pytest
 from psycopg import errors
 
+from ledger.db import Database
+from ledger.services import reconciliation
 from tests.concurrency.conftest import LiveServer
 from tests.concurrency.load import Call, fire
 from tests.http import create_account, fund
-from tests.pg import Conn, PgServer, reconcile
+from tests.pg import Conn, PgServer
 from tests.pg import create_account as insert_account
 
 pytestmark = pytest.mark.slow
@@ -19,7 +21,9 @@ pytestmark = pytest.mark.slow
 ROUNDS = 300  # transfers in each direction
 
 
-def test_opposite_directions_never_deadlock(live_server: LiveServer, owner_conn: Conn) -> None:
+def test_opposite_directions_never_deadlock(
+    live_server: LiveServer, owner_conn: Conn, db: Database
+) -> None:
     """A->B and B->A, interleaved, as fast as 50 clients can send them.
 
     Every transfer needs both rows, so this is the worst case for contention: each
@@ -55,7 +59,7 @@ def test_opposite_directions_never_deadlock(live_server: LiveServer, owner_conn:
         "SELECT balance_cents FROM accounts WHERE id IN (%s, %s)", (a, b)
     ).fetchall()
     assert rows == [(100_000,), (100_000,)]
-    assert reconcile(owner_conn).ok
+    assert reconciliation.run(db).ok
 
 
 # ---------------------------------------------------------------- negative control

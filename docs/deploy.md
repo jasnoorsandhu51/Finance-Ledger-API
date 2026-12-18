@@ -31,8 +31,10 @@ unset ADMIN_DATABASE_URL
 
 ## 4. First deploy
 
+Without `--ha=false` the first deploy starts two machines. Later deploys keep the count.
+
 ```bash
-fly deploy --app <app-name>          # builds, runs migrations, starts the machine
+fly deploy --app <app-name> --ha=false   # builds, runs migrations, starts one machine
 python3 scripts/smoke.py https://<app-name>.fly.dev
 ```
 

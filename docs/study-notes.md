@@ -897,6 +897,88 @@ Each bug injected into app code on its own, suite rerun:
 
 ---
 
+## Phase 10: Ship it
+
+### 65. The image
+- **Multi-stage:** a build stage with uv installs dependencies, then the app, into
+  `/app/.venv`. The runtime stage copies only that venv, `alembic.ini` and `migrations/`.
+  No compiler, no uv, no tests in the final image.
+- **Layer order for caching:** `uv sync --no-install-project` with only `uv.lock` and
+  `pyproject.toml` mounted, *then* copy `src/`. Editing code doesn't reinstall dependencies.
+- **`--no-editable`:** the package is installed into site-packages, not linked to
+  `/app/src`, so the runtime image doesn't need the source tree.
+- **Same base image in both stages:** the venv's `python` is a symlink to
+  `/usr/local/bin/python3`; a different base would break it.
+- **Non-root, numeric `USER 10001:10001`**, and the code is owned by root, so a
+  compromised process can't rewrite it. Numeric so a platform can check "non-root"
+  without reading `/etc/passwd`.
+- **Exec-form `CMD`:** uvicorn is PID 1 and gets SIGTERM directly, for a graceful
+  shutdown. Shell form would put `sh` in between, which doesn't forward signals.
+- **`.dockerignore` is an allowlist** (`*` then `!src/` …): a new secret file in the repo
+  can't leak into the image by accident.
+- `WEB_CONCURRENCY` sets uvicorn's worker count (uvicorn reads it as the default for `--workers`).
+- **Interview:** "Two stages, dependencies cached separately from code, non-root, exec
+  form so SIGTERM reaches uvicorn, and an allowlist so nothing unexpected gets in."
+
+### 66. `docker compose up` = db → migrate → api
+- `migrate` is a one-shot service using the same image (`alembic upgrade head` as
+  `ledger_owner`); `api` waits for `service_completed_successfully`, and `migrate` waits
+  for the db healthcheck. The API container only ever gets the `ledger_app` URL.
+- Defaults for every variable, so it works with no `.env`. Tested from a clean copy of
+  the repo with a fresh volume: healthy in about 12 s (image cached).
+- CI's `image` job does the same, then runs the smoke test and `ledger reconcile`: the
+  thing we ship is tested, not just the source.
+
+### 67. Benchmark: what the numbers say
+- k6, 60 s, 50 clients, random transfers. 100 accounts: 644/s with 2 workers, 897/s with 4.
+  **More workers → more throughput** means the limit is Python CPU, not Postgres locks.
+- **Hot pair** (2 accounts): every transfer needs the same two row locks, so they run
+  one at a time. Median stays low (52 ms), but p99 is 1.37 s: that's the lock queue.
+  No 503s, so no wait reached the 5 s `lock_timeout`.
+- 422 insufficient funds is counted as a correct answer (`expectedStatuses(201, 422)`);
+  any other status fails the run (`http_req_failed rate==0`).
+- **Interview (hot accounts):** "Throughput on one account is bounded by how long its
+  row lock is held. Fixes: keep the transaction short (already ~ms), split the account
+  into sub-accounts, or batch postings to it."
+
+### 68. Deploy: Fly.io + Neon (ADR 0005)
+- Neon free ($0) + one Fly 256 MB machine that stops when idle. Same region (Fly `iad`,
+  Neon AWS us-east-1) so each query is a short round trip; a transfer makes several.
+- **Roles in a managed DB:** no superuser there. `scripts/provision_db.py` uses the
+  admin role (CREATEROLE + CREATEDB) to create `ledger_owner`, `ledger_app` and the
+  database. Postgres 16 gotcha: to `CREATE DATABASE … OWNER ledger_owner` you must be a
+  *member* of `ledger_owner` (creating a role gives admin option, not membership), hence
+  `GRANT ledger_owner TO current_user`. Tested against a non-superuser admin in a
+  throwaway container: provision → migrate → app → smoke test.
+- `CREATE ROLE … PASSWORD` takes no bind parameters, so the password is composed
+  client-side with `sql.Literal` (safely quoted), never with an f-string.
+- Passwords go from the script to `fly secrets import` on stdin: never printed, never
+  in shell history, never on a command line.
+- **Migrations as `release_command`:** they run before new machines start; if one fails,
+  the deploy stops and the old version keeps serving. Trade-off: Fly secrets are per app,
+  so API machines also hold the owner URL (the code never reads it).
+- **CD:** `deploy` needs `check` and `image`, runs only on pushes to `main` and only when
+  `vars.FLY_APP` is set, then smoke-tests the live URL. The workflow's
+  `cancel-in-progress` is now PR-only: a newer push must never kill a deploy halfway.
+- Direct Neon endpoint, not the pooler. If a pooler is added later, our code is safe in
+  PgBouncer transaction mode: only `SET LOCAL` and `pg_try_advisory_xact_lock`.
+
+### 69. Coverage
+- `pytest-cov`, branch coverage, `fail_under = 90` in pyproject, so CI fails below 90 %.
+  Currently 99 %. A markdown table goes to the GitHub job summary.
+- Code run in subprocesses (live uvicorn, the CLI in the storm test) isn't measured;
+  the same code is covered in-process by other tests.
+- **Interview:** "Coverage is a floor, not a goal. What I trust is the mutation check from
+  Phase 8: inject bugs and see the suite fail."
+
+### Gotchas in Phase 10
+- `docker images` "Size" (345 MB) counts more than the layers; the real content is
+  ~120 MB base + ~110 MB venv (SQLAlchemy and uvloop are the biggest; bytecode is compiled).
+- The README's sample `ledger reconcile` output and benchmark numbers come from real runs.
+  Re-measure rather than edit them by hand.
+
+---
+
 ## Practice questions so far
 1. Why sync endpoints for a ledger? What would make you switch to async?
 2. What problem does SERIALIZABLE solve that `FOR UPDATE` doesn't?
@@ -943,3 +1025,8 @@ Each bug injected into app code on its own, suite rerun:
 43. A transfer hits `lock_timeout`. What does the client see, and why is retrying with the same key safe?
 44. Why must `/healthz` not check the database, while `/readyz` must?
 45. How would you follow one failed transfer through the logs?
+46. Walk through your Dockerfile. Why two stages? Why does layer order matter? Why exec-form CMD?
+47. How do migrations run in production, and what happens to live traffic if one fails?
+48. Throughput went up with more workers. What does that tell you? What changes with one hot account?
+49. Your managed Postgres has no superuser. How did you create the two roles, and what Postgres 16 rule did you hit?
+50. Why is `cancel-in-progress` off for pushes to main?

@@ -249,17 +249,29 @@ def test_openapi_documents_the_header(client: TestClient) -> None:
     assert {"400", "409", "422"} <= set(op["responses"])
 
 
-def test_logs_replays_with_the_key(
-    client: TestClient, alice: int, bob: int, caplog: pytest.LogCaptureFixture
+def test_logs_the_idempotency_outcome_of_every_attempt(
+    client: TestClient, owner_conn: Conn, alice: int, bob: int, caplog: pytest.LogCaptureFixture
 ) -> None:
-    transfer(client, alice, bob, 2_500, key="k1")
-    transfer(client, alice, bob, 2_500, key="k1")
+    transfer(client, alice, bob, 2_500, key="k1")  # new, committed
+    transfer(client, alice, bob, 2_500, key="k1")  # replayed
+    transfer(client, alice, bob, 9_999, key="k1")  # same key, different body
+    owner_conn.rollback()
+    owner_conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('k2', 0))")
+    transfer(client, alice, bob, 2_500, key="k2")  # in flight elsewhere
+    owner_conn.rollback()
+    transfer(client, alice, bob, 10**9, key="k3")  # new, but insufficient funds
 
     formatter = logging.getLogger().handlers[0].formatter
     assert formatter is not None
     events = [
         json.loads(formatter.format(r)) for r in caplog.records if r.name == "ledger.transfers"
     ]
-    assert [e["event"] for e in events] == ["transfer.committed", "transfer.replayed"]
-    assert {e["idempotency_key"] for e in events} == {"k1"}
+    assert [(e["event"], e["idempotency"], e.get("reason")) for e in events] == [
+        ("transfer.committed", "new", None),
+        ("transfer.replayed", "replayed", None),
+        ("transfer.rejected", "mismatch", "idempotency-key-reused"),
+        ("transfer.rejected", "conflict", "idempotency-key-in-use"),
+        ("transfer.rejected", "new", "insufficient-funds"),
+    ]
+    assert [e["idempotency_key"] for e in events] == ["k1", "k1", "k1", "k2", "k3"]
     assert events[0]["transaction_id"] == events[1]["transaction_id"]

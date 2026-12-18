@@ -10,6 +10,9 @@ grants. Each is proven by tests: a 1,000-transfer concurrency storm over real HT
 Hypothesis state-machine tests, and a reconciliation command that recomputes every
 balance from the entries.
 
+**Live:** <https://finance-ledger-api.fly.dev/docs> (interactive API docs). It sleeps
+when idle, so the first request can take a few seconds.
+
 ## Try it in 5 minutes
 
 Requires Docker. No `.env` needed.

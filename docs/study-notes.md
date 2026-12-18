@@ -960,6 +960,12 @@ Each bug injected into app code on its own, suite rerun:
 - **CD:** `deploy` needs `check` and `image`, runs only on pushes to `main` and only when
   `vars.FLY_APP` is set, then smoke-tests the live URL. The workflow's
   `cancel-in-progress` is now PR-only: a newer push must never kill a deploy halfway.
+- **First deploy, for real:** Fly built the image remotely (64 MB compressed), gave the app
+  a free *shared* IPv4 plus an IPv6 (a dedicated IPv4 costs extra), ran `alembic upgrade head`
+  as the release command, then started one machine (`--ha=false`; the default is two).
+  `scripts/smoke.py` passed against the live URL, and `fly ssh console -C "ledger reconcile"` was ok.
+- **Neon project version is fixed at creation.** The first project was Postgres 18; rather than
+  move local/CI to 18, a new Postgres 16 project was created, so prod matches what the tests run.
 - Direct Neon endpoint, not the pooler. If a pooler is added later, our code is safe in
   PgBouncer transaction mode: only `SET LOCAL` and `pg_try_advisory_xact_lock`.
 

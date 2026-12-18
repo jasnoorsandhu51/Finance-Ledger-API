@@ -48,7 +48,7 @@ select = [
 # ---------------------------------------------------------------- mypy
 [tool.mypy]
 strict = true
-files = ["src", "tests", "migrations"]
+files = ["src", "tests", "migrations", "scripts"]
 plugins = ["pydantic.mypy"]
 warn_unreachable = true
 
@@ -75,6 +75,17 @@ dev = [
     "mypy>=2.5.0",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.17.7",
     "testcontainers[postgres]>=4.9",
 ]
+
+# ---------------------------------------------------------------- coverage
+[tool.coverage.run]
+source = ["ledger"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+skip_covered = true

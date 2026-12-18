@@ -35,6 +35,6 @@ must show plainly where a transaction starts and ends and which rows it locks.
   async I/O. That is acceptable here; switch to async only if a benchmark shows the
   need.
 - Every locking statement is hand-written, so the locking helper must be the single
-  place that locks accounts (Phase 4).
+  place that locks accounts (`services/locking.py::lock_accounts`).
 - Tests need a real Postgres (testcontainers). SQLite cannot reproduce row locks,
   deferred constraints or advisory locks.
